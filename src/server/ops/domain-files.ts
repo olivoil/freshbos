@@ -443,6 +443,55 @@ export const upload = defineOp({
   },
 });
 
+export const AttachExpenseReceiptInput = z.object({
+  expenseSourceId: PathId,
+  filename: z.string().max(500),
+  bytes: z.instanceof(Uint8Array),
+  replace: z.boolean().optional(),
+});
+
+/**
+ * Attaches an uploaded file as an expense's receipt, through the same checks and storage as
+ * POST /api/files/upload (entityType=expense, relation=receipt). Unlike that upload, an expense
+ * that already has a receipt is refused unless replace is true; then the previous receipt is
+ * detached, as the web upload does. Used by the MCP tool attach_expense_receipt.
+ */
+export const attachExpenseReceipt = defineOp({
+  access: "session",
+  input: AttachExpenseReceiptInput,
+  run: async (ctx, input) => {
+    const expenseSourceId = input.expenseSourceId;
+    if (!linksAllowed(ctx, [{ entityType: "expense", entitySourceId: expenseSourceId }], "write"))
+      throw new OpError(404, "expense not found");
+    if (!fileEntityExists(ctx.db, "expense", expenseSourceId))
+      throw new OpError(404, "expense not found");
+    if (!input.replace) {
+      const existing = ctx.sqlite
+        .prepare("SELECT 1 FROM expense_attachments WHERE expense_source_id = ? LIMIT 1")
+        .get(expenseSourceId);
+      if (existing)
+        throw new OpError(
+          409,
+          "This expense already has a receipt. Pass replace: true to replace it.",
+        );
+    }
+    const file = await storeUpload(ctx, {
+      filename: input.filename,
+      bytes: input.bytes,
+      entityType: "expense",
+      entitySourceId: expenseSourceId,
+      relation: "receipt",
+    });
+    ctx.services.recordEvent("files.upload", "domain-api", {
+      fileSourceId: file.sourceId,
+      entityType: "expense",
+      entitySourceId: expenseSourceId,
+    });
+    ctx.setStatus(201);
+    return { ok: true as const, data: file };
+  },
+});
+
 /**
  * Checks an upload (size, type sniffed from the bytes, the record it's for), stores the bytes and
  * records the file, linked to the record when one is given. Returns the file row.

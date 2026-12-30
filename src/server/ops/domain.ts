@@ -142,6 +142,7 @@ export const domainOps = {
 
   "files.list": files.list,
   "files.upload": files.upload,
+  "files.attachExpenseReceipt": files.attachExpenseReceipt,
   "files.get": files.get,
   "files.content": files.content,
   "files.locate": files.locate,

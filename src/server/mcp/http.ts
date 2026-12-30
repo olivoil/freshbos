@@ -4,7 +4,7 @@
  */
 import { MCP_PROTOCOL_VERSION } from "./server";
 import { mcpChallenge, originOf } from "../auth/mcp-http";
-import { ApiError, jsonResponse, readJson } from "../rpc";
+import { ApiError, jsonResponse, readJson, UPLOAD_BODY_LIMIT } from "../rpc";
 import type { OpResult } from "../ops/types";
 import type { OpOutput } from "../ops";
 
@@ -17,7 +17,9 @@ export async function mcpPost(
 ): Promise<Response> {
   let payload: unknown;
   try {
-    payload = await readJson(request);
+    // A receipt sent as base64 (attach_expense_receipt) is larger than a normal JSON body:
+    // allow the same request size as POST /api/files/upload.
+    payload = await readJson(request, undefined, UPLOAD_BODY_LIMIT);
   } catch (err) {
     if (err instanceof ApiError && err.status === 400) {
       return jsonResponse(

@@ -145,6 +145,7 @@ On expenses and bills, those fields are money.
 ### Expenses & Payments
 
 - `list_expenses`, `get_expense`, `create_expense`, `update_expense`, `find_duplicate_expenses`
+- `attach_expense_receipt` — attach a receipt file to an expense. Send `expenseSourceId`, `filename`, `mimeType` and the file as base64 in `content`. Same limits as the web upload: PDF, PNG, JPEG, GIF, WebP or HEIC, up to 10 MB; the type is detected from the file, and `mimeType` is only a hint. If the expense already has a receipt, the call is refused unless `replace: true`. Replacing detaches the previous receipt, which stays in Uploads, as in the web app. Needs write access to the expense.
 - `list_payments`, `create_payment`
 
 Pass a unique `clientRequestId` (such as a UUID) on money-creating tool calls (`create_invoice`, `generate_invoice_from_time`, `create_payment`, `create_expense`, `create_resource` for `bills`, `billPayments`, `creditNotes`, `otherIncomes`, `manualJournalEntries`, and `invoice_action` with `apply_credit` or `duplicate`) so a retried call counts once and returns the original record instead of creating a duplicate.
