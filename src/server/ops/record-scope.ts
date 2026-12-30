@@ -32,6 +32,7 @@ import {
 import { unwrapBody } from "../repositories/resources";
 import { lineTimeEntryIds } from "../../shared/line-time-entries";
 import { listTeamMembers } from "../services/auth-service";
+import { freshbooksIdentityToUser } from "../repositories/freshbooks-team-identity";
 import { checkApiEndpointPermission } from "../../shared/api-permissions";
 import { sessionOf } from "./domain-shared";
 import { OpError } from "./types";
@@ -45,6 +46,9 @@ export function scopeOf(ctx: OpContext): RecordScope {
     .where(eq(users.sourceId, member.userSourceId))
     .get();
   const ownerIds = [member.userSourceId, user?.identityUuid].filter((v): v is string => Boolean(v));
+  for (const [identity, userId] of freshbooksIdentityToUser(ctx.db)) {
+    if (userId === member.userSourceId && !ownerIds.includes(identity)) ownerIds.push(identity);
+  }
   // The projects this member manages (Projects → Edit → Project manager).
   const managed = ownerIds.length
     ? ctx.db
@@ -54,7 +58,7 @@ export function scopeOf(ctx: OpContext): RecordScope {
         .all()
         .map((p) => p.sourceId)
     : [];
-  return recordScopeFor(member, [user?.identityUuid], managed);
+  return recordScopeFor(member, ownerIds, managed);
 }
 
 function expenseOwnedLookup(ctx: OpContext, scope: RecordScope) {
