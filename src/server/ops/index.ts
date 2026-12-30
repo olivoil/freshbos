@@ -74,6 +74,7 @@ export const ops = {
   "backups.offsite.google.connect": offsiteBackups.googleConnect,
   "backups.offsite.google.callback": offsiteBackups.googleCallback,
   "backups.offsite.google.disconnect": offsiteBackups.googleDisconnect,
+  "mcp.authorize": mcp.authorize,
   "mcp.handle": mcp.handle,
   ...publicOps,
   ...clientPortalOps,

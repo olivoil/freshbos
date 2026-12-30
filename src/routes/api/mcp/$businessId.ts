@@ -17,7 +17,10 @@ export const Route = createFileRoute("/api/mcp/$businessId")({
         // Unknown, or business #1 (whose endpoint is /api/mcp): no endpoint here (#755).
         if (!isBusinessId(params.businessId) || !(await isBusinessMcpEndpoint(params.businessId)))
           return mcpEndpointNotFound();
-        return mcpPost(request, (payload) => callOp(request, "mcp.handle", { payload }));
+        return mcpPost(request, {
+          authorize: () => callOp(request, "mcp.authorize"),
+          handle: (payload) => callOp(request, "mcp.handle", { payload }),
+        });
       },
     }),
   },

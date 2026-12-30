@@ -25,6 +25,11 @@ function messageCount(payload: unknown): number {
   return payload.length > MCP_MAX_BATCH ? 1 : Math.max(1, payload.length);
 }
 
+export const authorize = defineOp({
+  access: "session",
+  run: () => ({ ok: true as const }),
+});
+
 export const handle = defineOp({
   access: "session",
   input: McpHandleInput,

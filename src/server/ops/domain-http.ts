@@ -3,7 +3,7 @@
  * never see a Request. Nothing here touches the database.
  */
 import type { z } from "zod";
-import { decodeBase64 } from "../base64";
+import { decodeBase64, stripDataUrlPrefix } from "../base64";
 import { fileResponseHeaders, MAX_UPLOAD_BYTES } from "../file-storage";
 import { ApiError, opResponse, UPLOAD_BODY_LIMIT } from "../rpc";
 import { BodyTooLargeError, readLimitedBytes } from "../request-body";
@@ -183,8 +183,7 @@ export async function readUpload(request: Request): Promise<z.infer<typeof Uploa
     entitySourceId = field(body.entitySourceId) ?? field(body.expenseSourceId) ?? null;
     relation = field(body.relation) ?? relation;
     const dataUrl = field(body.dataUrl);
-    const base64 =
-      field(body.base64) ?? (dataUrl ? dataUrl.replace(/^data:[^;]+;base64,/, "") : "");
+    const base64 = field(body.base64) ?? (dataUrl ? stripDataUrlPrefix(dataUrl) : "");
     if (base64) bytes = decodeBase64(base64);
   }
   if (bytes.byteLength > MAX_UPLOAD_BYTES) throw new ApiError(413, TOO_LARGE_ERROR);

@@ -12,7 +12,6 @@ import * as agreementOps from "../ops/agreements";
 import * as business from "../ops/business";
 import * as expenses from "../ops/domain-expenses";
 import * as files from "../ops/domain-files";
-import { decodeBase64 } from "../base64";
 import * as reporting from "../ops/domain-reporting";
 import * as reconciliation from "../ops/domain-reconciliation";
 import { RECORD_MATCH_TYPES } from "../services/reconciliation-service";
@@ -983,7 +982,7 @@ const TOOLS: ToolDef[] = [
   {
     name: "attach_expense_receipt",
     description:
-      "Attach a receipt file (PDF, PNG, JPEG, GIF, WebP or HEIC, up to 10 MB) to an expense. Send the file as base64 in content. The file type is detected from the file itself; mimeType is only a hint. By default, if the expense already has a receipt the call is refused, so an existing receipt is never overwritten by accident. Pass replace: true to replace it: the previous receipt is detached and stays in Uploads, as when a receipt is replaced in the web app. Returns the stored file (sourceId, originalFilename, mediaType, byteLength).",
+      "Attach a receipt file (PDF, PNG, JPEG, GIF, WebP or HEIC, up to 10 MB) to an expense. Send the file as base64 in content (optional mimeType is only a hint; the file type is detected from the content). By default, if the expense already has a receipt the call is refused, so an existing receipt is never overwritten by accident. Pass replace: true to replace it: the previous receipt is detached and stays in Uploads, as when a receipt is replaced in the web app. Returns the stored file (sourceId, originalFilename, mediaType, byteLength).",
     readOnly: false,
     inputSchema: {
       type: "object",
@@ -996,7 +995,7 @@ const TOOLS: ToolDef[] = [
         mimeType: {
           type: "string",
           description:
-            "MIME type of the file, e.g. application/pdf or image/jpeg. The stored type is detected from the file content",
+            "Optional MIME type hint, e.g. application/pdf or image/jpeg. The stored type is detected from the file content",
         },
         content: { type: "string", description: "The file content, base64-encoded" },
         replace: {
@@ -1005,23 +1004,22 @@ const TOOLS: ToolDef[] = [
             "Replace the expense's existing receipt (default false: refuse if it already has one)",
         },
       },
-      required: ["expenseSourceId", "filename", "mimeType", "content"],
+      required: ["expenseSourceId", "filename", "content"],
     },
-    staticPermission: { method: "POST", pathname: "/api/files/upload" },
-    permission: () => ({ method: "POST", pathname: "/api/files/upload" }),
-    execute: async (ctx, args) => {
-      const content = requireString(args, "content").replace(/^data:[^;,]*(;[^;,]+)*;base64,/, "");
-      requireString(args, "mimeType");
+    staticPermission: { method: "POST", pathname: "/api/expenses" },
+    permission: (args) => ({
+      method: "POST",
+      pathname: `/api/expenses/${segment(args.expenseSourceId)}`,
+    }),
+    execute: (ctx, args) => {
       if (args.replace !== undefined && typeof args.replace !== "boolean")
-        throw new Error("replace must be a boolean");
-      return camelCaseKeys(
-        await runOp(ctx, files.attachExpenseReceipt, {
-          expenseSourceId: requireString(args, "expenseSourceId"),
-          filename: requireString(args, "filename").slice(0, 500),
-          bytes: decodeBase64(content),
-          replace: args.replace === true,
-        }),
-      );
+        throw new OpError(400, "replace must be a boolean");
+      return runOp(ctx, files.attachExpenseReceipt, {
+        expenseSourceId: requireString(args, "expenseSourceId"),
+        filename: requireString(args, "filename").slice(0, 500),
+        content: requireString(args, "content"),
+        replace: args.replace === true,
+      });
     },
   },
   {

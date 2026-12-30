@@ -14,7 +14,10 @@ export const Route = createFileRoute("/api/mcp")({
   server: {
     handlers: apiHandlers({
       POST: ({ request }) =>
-        mcpPost(request, (payload) => callOp(request, "mcp.handle", { payload })),
+        mcpPost(request, {
+          authorize: () => callOp(request, "mcp.authorize"),
+          handle: (payload) => callOp(request, "mcp.handle", { payload }),
+        }),
     }),
   },
 });

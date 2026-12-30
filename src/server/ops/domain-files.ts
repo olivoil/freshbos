@@ -2,6 +2,7 @@
 import { eq } from "drizzle-orm";
 import { z } from "zod";
 import { files } from "../../db/schema";
+import { decodeBase64Strict, stripDataUrlPrefix } from "../base64";
 import {
   MAX_UPLOAD_BYTES,
   displayFilename,
@@ -446,9 +447,20 @@ export const upload = defineOp({
 export const AttachExpenseReceiptInput = z.object({
   expenseSourceId: PathId,
   filename: z.string().max(500),
-  bytes: z.instanceof(Uint8Array),
+  content: z.string(),
   replace: z.boolean().optional(),
 });
+
+const RECEIPT_EXISTS_ERROR =
+  "This expense already has a receipt. Pass replace: true to replace it.";
+
+function hasExpenseAttachment(sqlite: OpContext["sqlite"], expenseSourceId: string): boolean {
+  return Boolean(
+    sqlite
+      .prepare("SELECT 1 FROM expense_attachments WHERE expense_source_id = ? LIMIT 1")
+      .get(expenseSourceId),
+  );
+}
 
 /**
  * Attaches an uploaded file as an expense's receipt, through the same checks and storage as
@@ -465,30 +477,45 @@ export const attachExpenseReceipt = defineOp({
       throw new OpError(404, "expense not found");
     if (!fileEntityExists(ctx.db, "expense", expenseSourceId))
       throw new OpError(404, "expense not found");
-    if (!input.replace) {
-      const existing = ctx.sqlite
-        .prepare("SELECT 1 FROM expense_attachments WHERE expense_source_id = ? LIMIT 1")
-        .get(expenseSourceId);
-      if (existing)
-        throw new OpError(
-          409,
-          "This expense already has a receipt. Pass replace: true to replace it.",
-        );
-    }
-    const file = await storeUpload(ctx, {
-      filename: input.filename,
-      bytes: input.bytes,
-      entityType: "expense",
-      entitySourceId: expenseSourceId,
-      relation: "receipt",
+    if (!input.replace && hasExpenseAttachment(ctx.sqlite, expenseSourceId))
+      throw new OpError(409, RECEIPT_EXISTS_ERROR);
+
+    const decoded = decodeBase64Strict(stripDataUrlPrefix(input.content), {
+      maxBytes: MAX_UPLOAD_BYTES,
     });
+    if (!decoded.ok) {
+      throw decoded.reason === "too_large"
+        ? new OpError(413, TOO_LARGE_ERROR)
+        : new OpError(400, "content must be valid base64");
+    }
+
+    const file = await storeUpload(
+      ctx,
+      {
+        filename: input.filename,
+        bytes: decoded.bytes,
+        entityType: "expense",
+        entitySourceId: expenseSourceId,
+        relation: "receipt",
+      },
+      {},
+      { replaceExpenseReceipt: input.replace === true },
+    );
     ctx.services.recordEvent("files.upload", "domain-api", {
       fileSourceId: file.sourceId,
       entityType: "expense",
       entitySourceId: expenseSourceId,
     });
     ctx.setStatus(201);
-    return { ok: true as const, data: file };
+    return {
+      ok: true as const,
+      data: {
+        sourceId: file.sourceId,
+        originalFilename: file.originalFilename,
+        mediaType: file.mediaType,
+        byteLength: file.byteLength,
+      },
+    };
   },
 });
 
@@ -501,8 +528,12 @@ export async function storeUpload(
   input: z.infer<typeof UploadInput>,
   /** More provenance for the file row (e.g. which client uploaded it from the portal). */
   extraRaw: Record<string, unknown> = {},
-  /** A project file: documents, spreadsheets, text and ZIP files are allowed too. */
-  options: { projectFile?: boolean } = {},
+  /**
+   * `projectFile`: documents, spreadsheets, text and ZIP files are allowed too.
+   * `replaceExpenseReceipt`: when false, refuse (409) if a receipt appeared while the upload was
+   * in flight, cleaning up the stored file instead of detaching the winner.
+   */
+  options: { projectFile?: boolean; replaceExpenseReceipt?: boolean } = {},
 ) {
   const { db } = ctx;
   const { bytes, entityType, entitySourceId } = input;
@@ -539,7 +570,20 @@ export async function storeUpload(
       ...extraRaw,
     },
   });
-  if (entitySourceId) linkFileToEntity(db, { fileSourceId, entityType, entitySourceId, relation });
+  if (entitySourceId) {
+    if (
+      entityType === "expense" &&
+      relation === "receipt" &&
+      options.replaceExpenseReceipt === false &&
+      hasExpenseAttachment(ctx.sqlite, entitySourceId)
+    ) {
+      const { storageKey } = deleteFileRecord(db, fileSourceId);
+      if (storageKey && ctx.storage.delete)
+        await ctx.storage.delete(storageKey).catch(() => undefined);
+      throw new OpError(409, RECEIPT_EXISTS_ERROR);
+    }
+    linkFileToEntity(db, { fileSourceId, entityType, entitySourceId, relation });
+  }
   return db.select().from(files).where(eq(files.sourceId, fileSourceId)).get()!;
 }
 
