@@ -74,7 +74,10 @@ function UnbilledImportModal({
     placeholderData: (prev) => prev,
   });
   const projects = reviewProjects(summary.data?.find((s) => s.clientSourceId === clientId));
-  const body = { ...reviewBody(clientId, review, today), currencyCode };
+  // Preview always returns the same lines regardless of includeReceipts, so leave it out of the
+  // query key to avoid refetching when toggling the checkbox.
+  const { includeExpenseReceipts: _ignored, ...previewBody } = reviewBody(clientId, review, today);
+  const body = { ...previewBody, currencyCode };
   const query = useQuery({
     queryKey: ["invoice-unbilled", body],
     enabled: !reviewProblem,
@@ -142,6 +145,9 @@ function UnbilledImportModal({
             ({shownQty(c.line.qty)} h × {money(c.line.unitCost, currencyCode)})
           </span>
         ) : null}
+        {c.kind === "expense" && c.line.hasReceipt ? (
+          <span className="muted"> · receipt</span>
+        ) : null}
       </span>
       <strong style={{ fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>
         {money(c.amount, currencyCode)}
@@ -163,7 +169,11 @@ function UnbilledImportModal({
             className="btn primary"
             disabled={picked.length === 0}
             onClick={() => {
-              addLines(candidatesToPaperLines(picked));
+              addLines(
+                candidatesToPaperLines(picked, Date.now(), {
+                  includeReceipts: review.includeReceipts,
+                }),
+              );
               onClose();
             }}
           >
@@ -175,8 +185,15 @@ function UnbilledImportModal({
       <ReviewFields
         state={review}
         onChange={(next) => {
+          const filtersChanged =
+            next.range !== review.range ||
+            next.from !== review.from ||
+            next.to !== review.to ||
+            next.expenses !== review.expenses ||
+            next.format !== review.format ||
+            next.projects !== review.projects;
           setReview(next);
-          setUnpicked(new Set());
+          if (filtersChanged) setUnpicked(new Set());
         }}
         projects={projects}
         currency={currencyCode}

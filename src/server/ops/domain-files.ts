@@ -44,6 +44,12 @@ function inferMediaType(filename: string): string {
   return "application/octet-stream";
 }
 
+/** Hex-encoded SHA-256 digest of a byte buffer. */
+export async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", bytes as unknown as ArrayBuffer);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 /**
  * Stores bytes whose type was already sniffed (an allowed upload type) in file storage and adds the
  * `files` row. Returns the new file's source ID. Used by uploads and by receipts emailed in.
@@ -61,10 +67,7 @@ export async function storeFile(
   const id = crypto.randomUUID();
   const key = `uploads/${id}${storageExtension(input.mediaType)}`;
   await storage.put(key, input.bytes, input.mediaType);
-  const digest = await crypto.subtle.digest("SHA-256", input.bytes as unknown as ArrayBuffer);
-  const sha256 = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join(
-    "",
-  );
+  const sha256 = await sha256Hex(input.bytes);
   return recordStoredFile(db, {
     key,
     filename: input.filename,

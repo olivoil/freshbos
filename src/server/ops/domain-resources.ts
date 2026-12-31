@@ -17,6 +17,7 @@ import {
   EXPECTED_VERSION_KEY,
   editConflictMessage,
   recordVersion,
+  stableJson,
 } from "../../shared/record-version";
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -118,7 +119,8 @@ import { transactionsMatchedTo } from "../repositories/bank-match-records";
 import type { LockedSkip } from "../recurring/locked-skips";
 import { getBusinessProfile } from "../settings-store";
 import { nextOpeningBalanceRaw, openingBalanceOf } from "../repositories/opening-balance";
-import { loadDocumentAttachments } from "./document-attachments";
+import { selectExpenseReceiptIds } from "../repositories/files";
+import { loadDocumentAttachments, prepareExpenseReceiptCopies } from "./document-attachments";
 import { prepareInboxDocument, fileInboxDocument } from "./document-inbox";
 import { assertReceiptAllowed } from "./domain-files";
 import { createDocumentNote } from "./document-notes";
@@ -1266,33 +1268,49 @@ export async function createResource(
     const before = auditSnapshot(ctx.db, resource, null);
     let inbox: ReturnType<typeof prepareInboxDocument>;
     let newItems: string[] = [];
-    const created = await asClientError(() =>
-      // Settings → Accounting → Lock Date: a transaction dated in the locked period is rolled back.
-      inTransaction(ctx.db, () => {
-        inbox = prepareInboxDocument(ctx, resource, body);
-        const row = createTypedResource(ctx.db, resource, body, {
-          actor: actorOf(ctx),
-          portalHolderAuthorized: isOwnerOrAdmin(ctx),
-        }) as Record<string, unknown> | undefined;
-        assertTransactionUnlocked(ctx.db, resource, stringOrNull(row?.sourceId));
-        // The first revenue entry starts on the schedule's start date, even if billing starts later.
-        if (isRecurringResource(resource) || resource === "retainers")
-          assertDateUnlocked(
-            ctx.db,
-            stringOrNull(row?.startDate ?? row?.createDate),
-            "recurring revenue",
-          );
-        if (row?.sourceId) saveMoneyReceipt?.({ sourceId: String(row.sourceId) });
-        if (inbox && row) fileInboxDocument(ctx, resource, inbox, row);
-        newItems = addedItems(ctx.db, resource, stringOrNull(row?.sourceId), body);
-        if (duplicateOf && row?.sourceId) copyProjectTeam(ctx, duplicateOf, String(row.sourceId));
-        if (projectServiceList?.length && row?.sourceId) {
-          setProjectServices(ctx, String(row.sourceId), projectServiceList);
-          return getResource(ctx.db, resource, String(row.sourceId)) as Record<string, unknown>;
-        }
-        return row;
-      }),
-    );
+    const hasReceiptRequests =
+      resource === "invoices" && selectExpenseReceiptIds(unwrapBody(body, "invoices")).length > 0;
+    const receiptCopies = hasReceiptRequests ? await prepareExpenseReceiptCopies(ctx, body) : null;
+    let created: Record<string, unknown> | undefined;
+    try {
+      created = await asClientError(() =>
+        // Settings → Accounting → Lock Date: a transaction dated in the locked period is rolled back.
+        inTransaction(ctx.db, () => {
+          // Revalidate client eligibility inside the transaction after async receipt staging so a
+          // client deleted or merged while R2 answered can't receive a new invoice.
+          if (hasReceiptRequests) {
+            assertClientBillable(ctx.db, body, resource);
+            assertClientExists(ctx.db, resource, body);
+          }
+          inbox = prepareInboxDocument(ctx, resource, body);
+          const row = createTypedResource(ctx.db, resource, body, {
+            actor: actorOf(ctx),
+            portalHolderAuthorized: isOwnerOrAdmin(ctx),
+          }) as Record<string, unknown> | undefined;
+          assertTransactionUnlocked(ctx.db, resource, stringOrNull(row?.sourceId));
+          // The first revenue entry starts on the schedule's start date, even if billing starts later.
+          if (isRecurringResource(resource) || resource === "retainers")
+            assertDateUnlocked(
+              ctx.db,
+              stringOrNull(row?.startDate ?? row?.createDate),
+              "recurring revenue",
+            );
+          if (row?.sourceId) receiptCopies?.commit(String(row.sourceId));
+          if (row?.sourceId) saveMoneyReceipt?.({ sourceId: String(row.sourceId) });
+          if (inbox && row) fileInboxDocument(ctx, resource, inbox, row);
+          newItems = addedItems(ctx.db, resource, stringOrNull(row?.sourceId), body);
+          if (duplicateOf && row?.sourceId) copyProjectTeam(ctx, duplicateOf, String(row.sourceId));
+          if (projectServiceList?.length && row?.sourceId) {
+            setProjectServices(ctx, String(row.sourceId), projectServiceList);
+            return getResource(ctx.db, resource, String(row.sourceId)) as Record<string, unknown>;
+          }
+          return row;
+        }),
+      );
+      receiptCopies?.confirm();
+    } finally {
+      await receiptCopies?.cleanup();
+    }
     recordNewItems(ctx, newItems);
     // Client Access: a member who sees only specific clients keeps seeing a client they add.
     if (resource === "clients" && created?.sourceId) {
@@ -1732,37 +1750,85 @@ async function updateResource(ctx: OpContext, input: z.infer<typeof UpdateResour
       timeKeptWithPreviousClient: unknown;
       recurringExpensesOnMove: unknown;
     } | null = null;
-    const updated = await asClientError(() =>
-      inTransaction(db, () => {
-        let row = updateTypedResource(db, resource, sourceId, body, exactLookup, {
-          actor: actorOf(ctx),
-          portalHolderAuthorized: isOwnerOrAdmin(ctx),
-          canLiftPortalRestriction: ctx.session?.member.role === "owner",
-        });
-        if (isRecord(row) && "expensesKeptWithPreviousClient" in row) {
-          const {
-            expensesKeptWithPreviousClient,
-            timeKeptWithPreviousClient,
-            recurringExpensesOnMove,
-            ...rest
-          } = row as Record<string, unknown>;
-          movedNote = {
-            expensesKeptWithPreviousClient,
-            timeKeptWithPreviousClient,
-            recurringExpensesOnMove,
-          };
-          row = rest as typeof row;
-        }
-        assertTransactionUnlocked(db, resource, sourceId);
-        rotateShareLinkOnNewClient(ctx, resource, sourceId, existingRecord, row);
-        newItems = addedItems(db, resource, sourceId, body);
-        if (projectServiceList) {
-          setProjectServices(ctx, sourceId, projectServiceList);
-          return getResource(db, resource, sourceId);
-        }
-        return row;
-      }),
-    );
+    const hasReceiptRequests =
+      resource === "invoices" &&
+      Number(existingRecord.visibilityState ?? 0) !== 1 &&
+      selectExpenseReceiptIds(
+        unwrapBody(body, "invoices"),
+        Array.isArray(existingRecord.lines)
+          ? (existingRecord.lines as Array<{ name?: unknown; expenseSourceId?: unknown }>)
+          : [],
+      ).length > 0;
+    const versionBeforeStage = hasReceiptRequests
+      ? recordVersion(getResource(db, resource, sourceId, exactLookup))
+      : null;
+    const receiptCopies = hasReceiptRequests
+      ? await prepareExpenseReceiptCopies(ctx, body, {
+          sourceId,
+          visibilityState: existingRecord.visibilityState,
+          lines: existingRecord.lines,
+        })
+      : null;
+    let updated: unknown;
+    try {
+      updated = await asClientError(() =>
+        inTransaction(db, () => {
+          // Revalidate optimistic concurrency and client eligibility inside the transaction after
+          // async receipt staging (matches `closeBeforeMove`).
+          if (versionBeforeStage !== null) {
+            const latest = getResource(db, resource, sourceId, exactLookup) as
+              | Record<string, unknown>
+              | undefined;
+            if (!latest) throw new OpError(404, "Not found");
+            assertVisible(ctx, resource, latest);
+            if (recordVersion(latest) !== versionBeforeStage)
+              throw new OpError(409, editConflictMessage(resource), { conflict: true });
+            // Re-check the original invoice date against the lock date inside the transaction: a
+            // lock-date setting change during staging does not change the invoice version, and an
+            // update moving the invoice into an unlocked period would otherwise bypass the check.
+            assertTransactionUnlocked(db, resource, sourceId);
+            if (
+              clientIdOf(body) !== null &&
+              clientIdOf(body) !== stringOrNull(latest.clientSourceId)
+            ) {
+              assertClientBillable(db, body, resource);
+              assertClientExists(db, resource, body, latest);
+            }
+          }
+          let row = updateTypedResource(db, resource, sourceId, body, exactLookup, {
+            actor: actorOf(ctx),
+            portalHolderAuthorized: isOwnerOrAdmin(ctx),
+            canLiftPortalRestriction: ctx.session?.member.role === "owner",
+          });
+          if (isRecord(row) && "expensesKeptWithPreviousClient" in row) {
+            const {
+              expensesKeptWithPreviousClient,
+              timeKeptWithPreviousClient,
+              recurringExpensesOnMove,
+              ...rest
+            } = row as Record<string, unknown>;
+            movedNote = {
+              expensesKeptWithPreviousClient,
+              timeKeptWithPreviousClient,
+              recurringExpensesOnMove,
+            };
+            row = rest as typeof row;
+          }
+          assertTransactionUnlocked(db, resource, sourceId);
+          receiptCopies?.commit(sourceId);
+          rotateShareLinkOnNewClient(ctx, resource, sourceId, existingRecord, row);
+          newItems = addedItems(db, resource, sourceId, body);
+          if (projectServiceList) {
+            setProjectServices(ctx, sourceId, projectServiceList);
+            return getResource(db, resource, sourceId);
+          }
+          return row;
+        }),
+      );
+      receiptCopies?.confirm();
+    } finally {
+      await receiptCopies?.cleanup();
+    }
     recordNewItems(ctx, newItems);
     const audited = recordAudit(db, resource, sourceId, before);
     ctx.services.recordEvent(`${resource}.update`, "local-api", {
@@ -2109,8 +2175,10 @@ const anyAction = {
       input.body.preview === true
     )
       throw new OpError(400, "Retainer invoices can't be previewed.");
-    let body = stripProtectedKeys(input.body, resource);
+    const rawBody = stripProtectedKeys(input.body, resource);
+    let body = rawBody;
     let expenseCounts: { expensesAdded: number; expensesOtherCurrency: number } | null = null;
+    let revalidateGeneratedExpenses: (() => void) | null = null;
     if (input.action === "generate_invoice" && resource === "projects") {
       // A project's invoice (and its preview) holds everyone's unbilled time on it: notes, hours
       // and rates. Like invoicing time across entries, that needs access to everyone's time; a
@@ -2124,6 +2192,19 @@ const anyAction = {
         expensesAdded: prepared.expensesAdded,
         expensesOtherCurrency: prepared.expensesOtherCurrency,
       };
+      if (prepared.expensesAdded > 0) {
+        const expectedExtraLines = stableJson(prepared.body.extraLines);
+        revalidateGeneratedExpenses = () => {
+          const refreshed = projectInvoiceBody(ctx, input.sourceId, rawBody, asManager);
+          if (stableJson(refreshed.body.extraLines) !== expectedExtraLines) {
+            throw new OpError(
+              409,
+              "An unbilled expense changed while generating the invoice. Review the expenses and try again.",
+              { conflict: true },
+            );
+          }
+        };
+      }
     } else if (input.action === "generate_invoice" && resource === "timeEntries") {
       assertClientRefsVisible(ctx, body, { resource });
       const prepared = clientInvoiceBody(ctx, body);
@@ -2133,6 +2214,19 @@ const anyAction = {
           expensesAdded: prepared.expensesAdded,
           expensesOtherCurrency: prepared.expensesOtherCurrency,
         };
+      if (prepared.expensesAdded > 0) {
+        const expectedExtraLines = stableJson(prepared.body.extraLines);
+        revalidateGeneratedExpenses = () => {
+          const refreshed = clientInvoiceBody(ctx, rawBody);
+          if (stableJson(refreshed.body.extraLines) !== expectedExtraLines) {
+            throw new OpError(
+              409,
+              "An unbilled expense changed while generating the invoice. Review the expenses and try again.",
+              { conflict: true },
+            );
+          }
+        };
+      }
     }
     const onInvoiced = (invoiceSourceId: string) => save?.({ invoiceSourceId, ...expenseCounts });
     if (input.action === "unbilled_summary") {
@@ -2486,21 +2580,37 @@ const anyAction = {
       resource === "retainers" && RESTORE_ACTIONS.has(input.action)
         ? (getResource(ctx.db, resource, input.sourceId) as Record<string, unknown> | undefined)
         : undefined;
+    const receiptCopies =
+      input.action === "generate_invoice" &&
+      (resource === "projects" || resource === "timeEntries") &&
+      !asManager &&
+      body.preview !== true
+        ? await prepareExpenseReceiptCopies(ctx, {
+            lines: body.extraLines,
+            includeExpenseReceipts: body.includeExpenseReceipts,
+          })
+        : null;
     // Email errors (not configured 503 / invalid recipient 400 / delivery failure 502) keep their status.
-    const result = await executeResourceAction(
-      ctx.db,
-      resource,
-      input.sourceId,
-      input.action,
-      body,
-      {
+    let result: Awaited<ReturnType<typeof executeResourceAction>>;
+    try {
+      // Revalidate server-generated expense lines right after async receipt staging and before the
+      // synchronous transaction inside `executeResourceAction` so a concurrent amount/markup edit
+      // cannot be billed at a stale total.
+      if (receiptCopies) revalidateGeneratedExpenses?.();
+      result = await executeResourceAction(ctx.db, resource, input.sourceId, input.action, body, {
         actor: actorOf(ctx),
         emailAttachments,
         canSeeClient: clientFilterOf(ctx),
         portalHolderAuthorized: isOwnerOrAdmin(ctx),
-        onInvoiced,
-      },
-    );
+        onInvoiced: (invoiceSourceId) => {
+          receiptCopies?.commit(invoiceSourceId);
+          onInvoiced(invoiceSourceId);
+        },
+      });
+      if (result.ok) receiptCopies?.confirm();
+    } finally {
+      await receiptCopies?.cleanup();
+    }
     const replayed = "replayed" in result && result.replayed === true;
     // The copy an earlier press made may since have moved out of this person's sight.
     if (replayed && input.action === "duplicate" && "data" in result)

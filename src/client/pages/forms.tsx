@@ -66,6 +66,7 @@ import { useCanRequest } from "../lib/can";
 import { isNotesOnlyPayment, owedBeforePayment, paymentEditBody } from "../lib/payment-edit";
 import type { EditablePayment } from "../lib/payment-edit";
 import type { PaymentPrefill } from "./documents/payment-prefill";
+import { clearPendingReceiptFlags } from "./documents/unbilled-lines";
 import { useCurrentUser } from "./ops/shared";
 import { projectManagerId } from "./ops/projects";
 import { ServicesChecklist } from "./ops/project-services-picker";
@@ -160,7 +161,11 @@ import {
   summarizeLateFee,
   summarizeReminders,
 } from "../components/late-payments";
-import { DocumentAttachments, useDocumentAttachments } from "./documents/attachments";
+import {
+  attachmentsQueryKey,
+  DocumentAttachments,
+  useDocumentAttachments,
+} from "./documents/attachments";
 import { UnbilledImportButton } from "./documents/unbilled-import";
 import { useBillForm } from "./bill-form";
 import {
@@ -681,6 +686,7 @@ export function paperDocToApiBody(
       modernTimeEntries: l.modernTimeEntries ?? [],
       // The expense this line rebills (null for none): a removed line unbills it on the server.
       expenseSourceId: l.expenseSourceId ?? null,
+      ...(l.expenseSourceId && l.includeReceipt ? { includeReceipt: true } : {}),
       ...(l.projectSourceId ? { projectSourceId: l.projectSourceId } : {}),
       ...(l.flatRate ? { flatRate: l.flatRate } : {}),
       // The catalog item it sells: stock moves with it once the invoice is sent.
@@ -890,6 +896,7 @@ export function InvoiceFormPage() {
   const { pendingSendDoc, setPendingSendDoc, sendDialog, sendEmail } = useDocumentSend("invoices");
   // Set once the draft is saved during a send attempt, so a retry doesn't create a duplicate.
   const [createdId, setCreatedId] = useState<string | null>(null);
+  const createdAttachments = useDocumentAttachments("invoice", createdId ?? undefined);
 
   const preselectedClient = useMemo(
     () =>
@@ -1035,6 +1042,13 @@ export function InvoiceFormPage() {
               });
           }}
           documentType="Invoice"
+          attachmentCount={createdAttachments.data?.length}
+          hasPendingAttachments={
+            !createdId &&
+            pendingSendDoc.lines.some((l) => Boolean(l.expenseSourceId && l.includeReceipt))
+          }
+          attachmentsLoading={Boolean(createdId) && createdAttachments.isLoading}
+          attachmentsError={Boolean(createdId) && createdAttachments.isError}
           documentNumber={pendingSendDoc.documentNumber}
           recipientEmail={pendingSendDoc.client?.email ?? ""}
           clientSourceId={pendingSendDoc.client?.id}
@@ -1058,6 +1072,9 @@ export function InvoiceFormPage() {
               id = res.data?.sourceId ?? null;
               if (!id) throw new Error("The invoice could not be saved, so it was not sent.");
               setCreatedId(id);
+              setPendingSendDoc((doc) =>
+                doc ? { ...doc, lines: clearPendingReceiptFlags(doc.lines) } : doc,
+              );
             }
             const sendRes = await sendEmail(id, emailPayload);
             const sentId = id;
@@ -1085,6 +1102,7 @@ export function InvoiceEditPage() {
   const { invoiceId } = useParams({ from: "/invoices/$invoiceId/edit" });
   const navigate = useNavigate();
   const toast = useToast();
+  const qc = useQueryClient();
   const { data, isLoading, error } = useResource<InvoiceRow>("invoices", invoiceId);
   const updateInvoice = useUpdateResource<InvoiceRow>("invoices");
   // Saves are refused (409) if the invoice changed in another tab since this page loaded it.
@@ -1213,15 +1231,18 @@ export function InvoiceEditPage() {
   const handleSave = async (doc: PaperDocumentData) => {
     const body = paperDocToUpdateBody(doc, saved);
     try {
-      await updateInvoice.mutateAsync({
+      const result = await updateInvoice.mutateAsync({
         sourceId: invoiceId,
         body,
         expectedVersion: loadedVersion.current,
       });
+      if (result.version) loadedVersion.setSavedVersion(result.version);
     } catch (err) {
       toast(`Couldn't save the invoice: ${errorMessage(err)}`, "error");
       return false;
     }
+    saveControl.current?.markSaved();
+    void qc.invalidateQueries({ queryKey: attachmentsQueryKey("invoice", invoiceId) });
     toast(`Invoice ${doc.documentNumber} updated`, "success");
     return back;
   };
@@ -1270,6 +1291,11 @@ export function InvoiceEditPage() {
           onClose={() => setPendingSendDoc(null)}
           documentType="Invoice"
           attachmentCount={invoiceAttachments.data?.length ?? 0}
+          hasPendingAttachments={pendingSendDoc.lines.some((l) =>
+            Boolean(l.expenseSourceId && l.includeReceipt),
+          )}
+          attachmentsLoading={invoiceAttachments.isLoading}
+          attachmentsError={invoiceAttachments.isError}
           documentNumber={pendingSendDoc.documentNumber}
           recipientEmail={sendClient(pendingSendDoc)?.email ?? ""}
           clientSourceId={sendClient(pendingSendDoc)?.id}
@@ -1294,6 +1320,10 @@ export function InvoiceEditPage() {
             });
             if (result.version) loadedVersion.setSavedVersion(result.version);
             saveControl.current?.markSaved();
+            setPendingSendDoc((doc) =>
+              doc ? { ...doc, lines: clearPendingReceiptFlags(doc.lines) } : doc,
+            );
+            void qc.invalidateQueries({ queryKey: attachmentsQueryKey("invoice", invoiceId) });
             const sendRes = await sendEmail(invoiceId, emailPayload);
             back();
             return sendRes;

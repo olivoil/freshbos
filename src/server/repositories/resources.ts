@@ -5702,7 +5702,9 @@ function computeDocumentLinesAndTotals(
         modernTimeEntries,
         projectSourceId: str(l.projectSourceId ?? l.project_id ?? lineRaw.project_id),
         expenseSourceId: str(
-          l.expenseSourceId ?? (l.expenseid && Number(l.expenseid) > 0 ? l.expenseid : null),
+          l.expenseSourceId ??
+            l.expense_source_id ??
+            (l.expenseid && Number(l.expenseid) > 0 ? l.expenseid : null),
         ),
         itemSourceId: str(l.itemSourceId ?? l.itemid),
         accountSourceId: sentId(l, "accountSourceId", "account_source_id"),

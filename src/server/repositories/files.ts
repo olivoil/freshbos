@@ -283,6 +283,9 @@ export type AttachmentDocumentKind = "invoice" | "estimate";
 /** Records with a list of files: invoices and estimates, projects (project files) and bills (the vendor's bill). */
 export type AttachmentOwnerKind = AttachmentDocumentKind | "project" | "bill";
 
+/** Most files one document can carry: keeps emails and the portal list a sensible size. */
+export const MAX_DOCUMENT_ATTACHMENTS = 20;
+
 /** The link relation of a file attached to an invoice or estimate. */
 export const DOCUMENT_ATTACHMENT_RELATION = "attachment";
 
@@ -369,4 +372,115 @@ export function detachDocumentAttachment(
     return { storageKey: null };
   }
   return deleteFileRecord(db, fileSourceId);
+}
+
+export type StoredReceiptFile = {
+  sourceId: string;
+  originalFilename: string | null;
+  mediaType: string | null;
+  localPath: string;
+  sha256: string | null;
+};
+
+/**
+ * Indexed query for stored receipt files of an expense (oldest first), skipping metadata-only
+ * FreshBooks imports that have no stored bytes (`local_path` missing). Starts from the indexed
+ * expense reference tables (`expense_attachments_expense_idx` and `file_links_entity_idx`) before
+ * joining `files` by its unique `source_id` index.
+ */
+export function expenseReceiptFileIdsQuery(expenseSourceId: string) {
+  return sql`SELECT f.source_id, f.original_filename, f.media_type, f.local_path, f.sha256
+        FROM (
+          SELECT ea.file_source_id
+          FROM expense_attachments ea
+          WHERE ea.expense_source_id = ${expenseSourceId}
+            AND ea.file_source_id IS NOT NULL
+          UNION
+          SELECT fl.file_source_id
+          FROM file_links fl
+          WHERE fl.entity_type = 'expense'
+            AND fl.entity_source_id = ${expenseSourceId}
+        ) refs
+        JOIN files f ON f.source_id = refs.file_source_id
+        WHERE f.local_path IS NOT NULL AND f.local_path <> ''
+        ORDER BY f.id ASC`;
+}
+
+export function expenseReceiptFiles(
+  db: DatabaseClient,
+  expenseSourceId: string,
+): StoredReceiptFile[] {
+  const rows = db.all<{
+    source_id: string;
+    original_filename: string | null;
+    media_type: string | null;
+    local_path: string;
+    sha256: string | null;
+  }>(expenseReceiptFileIdsQuery(expenseSourceId));
+  return rows
+    .filter((r) => Boolean(r.source_id && r.local_path))
+    .map((r) => ({
+      sourceId: r.source_id,
+      originalFilename: r.original_filename ?? null,
+      mediaType: r.media_type ?? null,
+      localPath: r.local_path,
+      sha256: r.sha256 ?? null,
+    }));
+}
+
+/**
+ * Single source of truth for which billed expenses on an invoice create/update/generate payload
+ * request receipt attachment, used by `prepareExpenseReceiptCopies` so authorization and copy
+ * staging always evaluate the exact same expense IDs. Returns `[]` when no `lines` were
+ * explicitly provided in `body`.
+ */
+export function selectExpenseReceiptIds(
+  body: Record<string, unknown>,
+  existingLines: ReadonlyArray<{ name?: unknown; expenseSourceId?: unknown }> = [],
+): string[] {
+  const includeAll = body.includeExpenseReceipts === true || body.include_expense_receipts === true;
+  let rawLines = body.lines ?? body.linesJson ?? body.lines_json;
+  if (typeof rawLines === "string") {
+    try {
+      rawLines = JSON.parse(rawLines);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(rawLines)) return [];
+  const isObj = (v: unknown): v is Record<string, unknown> =>
+    typeof v === "object" && v !== null && !Array.isArray(v);
+  const sentExpenseLinks = rawLines.some(
+    (l) =>
+      isObj(l) &&
+      (l.expenseSourceId !== undefined ||
+        l.expense_source_id !== undefined ||
+        l.expenseid !== undefined),
+  );
+  const out: string[] = [];
+  rawLines.forEach((item, i) => {
+    if (!isObj(item)) return;
+    let rawExp =
+      item.expenseSourceId ??
+      item.expense_source_id ??
+      (item.expenseid && Number(item.expenseid) > 0 ? item.expenseid : null);
+    if (!rawExp && !sentExpenseLinks) {
+      const old = existingLines[i];
+      if (old && (old.name ?? null) === (item.name ?? null) && old.expenseSourceId) {
+        rawExp = old.expenseSourceId;
+      }
+    }
+    const expId = rawExp === null || rawExp === undefined ? "" : String(rawExp).trim();
+    if (!expId) return;
+    const lineFlag =
+      typeof item.includeReceipt === "boolean"
+        ? item.includeReceipt
+        : typeof item.include_receipt === "boolean"
+          ? item.include_receipt
+          : undefined;
+    if (lineFlag === true || (lineFlag !== false && includeAll)) {
+      if (!out.includes(expId)) out.push(expId);
+    }
+  });
+  return out;
 }

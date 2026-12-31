@@ -348,6 +348,33 @@ export function ReviewFields({
             {EXPENSE_MODE_LABEL[m]}
           </label>
         ))}
+        {state.expenses !== "none" && (
+          <>
+            <label
+              style={{
+                display: "flex",
+                gap: 8,
+                alignItems: "center",
+                fontSize: 13,
+                marginTop: 6,
+                paddingTop: 4,
+              }}
+            >
+              <input
+                type="checkbox"
+                className="ui-checkbox"
+                checked={state.includeReceipts}
+                onChange={(e) => onChange({ ...state, includeReceipts: e.target.checked })}
+              />
+              Include receipts
+            </label>
+            <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+              Receipts are added to the invoice attachments so clients can download them. Removing
+              an expense line or replacing its receipt later won&apos;t remove the invoice
+              attachment; remove it from the invoice&apos;s attachments separately.
+            </div>
+          </>
+        )}
       </fieldset>
 
       <FormatField
@@ -518,11 +545,16 @@ export function GenerateInvoiceModal({
     return b;
   }, [selectedIds, clientId, review, today, rateTrim, rateError, rateNum, rebill]);
 
+  const previewBody = useMemo(() => {
+    const { includeExpenseReceipts: _ignored, ...rest } = body;
+    return rest;
+  }, [body]);
+
   const reviewing = Boolean(selectedIds) || (step === "review" && Boolean(clientId));
   const previewQuery = useQuery({
     enabled: reviewing && !rateError && !formError,
-    queryKey: ["time-invoice-preview", body, refreshKey],
-    queryFn: () => runGenerateInvoice("timeEntries", "all", { ...body, preview: true }),
+    queryKey: ["time-invoice-preview", previewBody, refreshKey],
+    queryFn: () => runGenerateInvoice("timeEntries", "all", { ...previewBody, preview: true }),
   });
   const preview: GenerateInvoiceResult["preview"] | undefined = previewQuery.data?.ok
     ? previewQuery.data.preview
@@ -845,7 +877,7 @@ function PreviewLines({
         <div key={`x${i}`} style={rowStyle}>
           <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>
             <strong>{l.name}</strong> · {l.description}
-            <span className="muted"> (expense)</span>
+            <span className="muted"> (expense{l.hasReceipt ? " · receipt" : ""})</span>
           </span>
           <strong style={{ fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>
             {money(l.unitCost, currency)}

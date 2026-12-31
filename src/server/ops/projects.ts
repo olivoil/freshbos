@@ -453,9 +453,16 @@ export function projectInvoiceBody(
   if (!managerOnly && !mayRead(ctx, "/api/expenses")) out.includeExpenses = false;
   if (!out.includeExpenses) {
     delete out.includeExpenses;
+    delete out.includeExpenseReceipts;
+    delete out.include_expense_receipts;
     return { body: out, expensesAdded: 0, expensesOtherCurrency: 0 };
   }
+  const includeReceipts =
+    !managerOnly && (out.includeExpenseReceipts ?? out.include_expense_receipts) === true;
   delete out.includeExpenses;
+  delete out.include_expense_receipts;
+  if (includeReceipts) out.includeExpenseReceipts = true;
+  else delete out.includeExpenseReceipts;
   // A member who sees only their own expenses bills only those (clientInvoiceBody does the same).
   const own = managerOnly ? null : ownExpensesSql(ctx, "e");
   const project = ctx.db
@@ -478,7 +485,18 @@ export function projectInvoiceBody(
   out.currencyCode = currency;
   const rows = ctx.sqlite
     .prepare(
-      `SELECT e.*, c.category AS category_name
+      `SELECT e.*, c.category AS category_name,
+         (EXISTS (
+           SELECT 1 FROM expense_attachments ea
+           JOIN files f ON f.source_id = ea.file_source_id
+           WHERE ea.expense_source_id = e.source_id
+             AND f.local_path IS NOT NULL AND f.local_path <> ''
+         ) OR EXISTS (
+           SELECT 1 FROM file_links fl
+           JOIN files f ON f.source_id = fl.file_source_id
+           WHERE fl.entity_type = 'expense' AND fl.entity_source_id = e.source_id
+             AND f.local_path IS NOT NULL AND f.local_path <> ''
+         )) AS has_stored_receipt
        FROM expenses e
        LEFT JOIN expense_categories c ON c.source_id = e.category_source_id
        WHERE e.project_source_id = ?${
@@ -516,10 +534,17 @@ export function clientInvoiceBody(
   const out: Record<string, unknown> = { ...body };
   // The client's expenses (vendor, date, notes) only for members whose modules open expenses.
   const mode = mayRead(ctx, "/api/expenses") ? clientExpenseMode(out) : "none";
+  const includeReceipts =
+    mode !== "none" && (out.includeExpenseReceipts ?? out.include_expense_receipts) === true;
   delete out.includeExpenses;
+  delete out.include_expense_receipts;
+  if (includeReceipts) out.includeExpenseReceipts = true;
+  else delete out.includeExpenseReceipts;
   const clientSourceId = stringOrNull(out.clientSourceId);
-  if (mode === "none" || !clientSourceId)
+  if (mode === "none" || !clientSourceId) {
+    delete out.includeExpenseReceipts;
     return { body: out, expensesAdded: 0, expensesOtherCurrency: 0 };
+  }
   const clientCurrency = ctx.db
     .select({ currencyCode: clients.currencyCode })
     .from(clients)
@@ -541,7 +566,18 @@ export function clientInvoiceBody(
   const own = ownExpensesSql(ctx, "e");
   const rows = ctx.sqlite
     .prepare(
-      `SELECT e.*, c.category AS category_name
+      `SELECT e.*, c.category AS category_name,
+         (EXISTS (
+           SELECT 1 FROM expense_attachments ea
+           JOIN files f ON f.source_id = ea.file_source_id
+           WHERE ea.expense_source_id = e.source_id
+             AND f.local_path IS NOT NULL AND f.local_path <> ''
+         ) OR EXISTS (
+           SELECT 1 FROM file_links fl
+           JOIN files f ON f.source_id = fl.file_source_id
+           WHERE fl.entity_type = 'expense' AND fl.entity_source_id = e.source_id
+             AND f.local_path IS NOT NULL AND f.local_path <> ''
+         )) AS has_stored_receipt
        FROM expenses e
        LEFT JOIN expense_categories c ON c.source_id = e.category_source_id
        LEFT JOIN projects p ON p.source_id = e.project_source_id

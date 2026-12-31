@@ -75,6 +75,8 @@ export type ReviewState = {
   /** Project keys picked ("" = time with no project), or null for every project. */
   projects: string[] | null;
   expenses: ExpenseMode;
+  /** Attach stored receipts of included expenses to the invoice (ON by default). */
+  includeReceipts: boolean;
   format: TimeInvoiceFormat;
 };
 
@@ -84,6 +86,7 @@ export const DEFAULT_REVIEW: ReviewState = {
   to: "",
   projects: null,
   expenses: "all",
+  includeReceipts: true,
   format: "detailed",
 };
 
@@ -135,6 +138,7 @@ export function reviewBody(
     ...(dateTo ? { dateTo } : {}),
     ...(state.projects ? { projectSourceIds: state.projects } : {}),
     includeExpenses: state.expenses,
+    ...(state.expenses !== "none" && state.includeReceipts ? { includeExpenseReceipts: true } : {}),
     format: state.format,
   };
 }

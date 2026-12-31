@@ -239,6 +239,7 @@ export type GenerateInvoiceResult = {
       qty: number;
       unitCost: number;
       expenseSourceId?: string;
+      hasReceipt?: boolean;
     }>;
     /** With skipUnrated: the time left out for having no hourly rate. */
     unratedCount?: number;

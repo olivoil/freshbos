@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 import { expenseBilledAmount, unbilledExpenseLines } from "../../../shared/project-expenses";
-import { appendLines, candidatesToPaperLines, unbilledCandidates } from "./unbilled-lines";
+import {
+  appendLines,
+  candidatesToPaperLines,
+  clearPendingReceiptFlags,
+  unbilledCandidates,
+} from "./unbilled-lines";
 
 const time = {
   name: "Website",
@@ -103,6 +108,31 @@ describe("unbilledCandidates", () => {
     expect(appendLines([blank], lines)).toEqual(lines);
     const filled = { ...blank, name: "Consulting", rate: 50 };
     expect(appendLines([filled], lines)).toEqual([filled, ...lines]);
+  });
+
+  it("sets includeReceipt only on picked expenses with stored receipts and clears flags after save", () => {
+    const withReceipt = { ...expense, hasReceipt: true };
+    const withoutReceipt = {
+      ...expense,
+      name: "No Receipt",
+      expenseSourceId: "502",
+      hasReceipt: false,
+    };
+    const candidates = unbilledCandidates([time], [withReceipt, withoutReceipt], []);
+    const on = candidatesToPaperLines(candidates, 1, { includeReceipts: true });
+    expect(on[0].includeReceipt).toBeUndefined();
+    expect(on[1]).toMatchObject({ expenseSourceId: "501", includeReceipt: true });
+    expect(on[2]).toMatchObject({ expenseSourceId: "502" });
+    expect(on[2].includeReceipt).toBeUndefined();
+    const off = candidatesToPaperLines(candidates, 1, { includeReceipts: false });
+    expect(off[1].includeReceipt).toBeUndefined();
+
+    // After a successful save, one-shot includeReceipt flags are consumed while expenseSourceId
+    // stays intact so manually removing the attachment later will not reattach it on retry/save.
+    const cleared = clearPendingReceiptFlags(on);
+    expect(cleared[1]).toMatchObject({ expenseSourceId: "501" });
+    expect(cleared[1].includeReceipt).toBeUndefined();
+    expect(clearPendingReceiptFlags(cleared)).toBe(cleared);
   });
 });
 

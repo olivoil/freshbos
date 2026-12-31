@@ -61,6 +61,17 @@ export interface SendEmailModalProps {
   defaultMessage?: string;
   /** How many files are attached to the document; when any, the dialog offers to include them. */
   attachmentCount?: number;
+  /** True when unsaved changes will add attachments on save (shows an unnumbered "Include attachments" box). */
+  hasPendingAttachments?: boolean;
+  /** True while the saved attachment list is still loading (holds sending until ready). */
+  attachmentsLoading?: boolean;
+  /** True when loading the attachment list failed (keeps an unnumbered "Include attachments" control visible). */
+  attachmentsError?: boolean;
+  /**
+   * When true, the attachment checkbox follows `attachPdf` (including PDF-disabled email templates)
+   * and omits `includeAttachments` on submit until the user explicitly toggles the checkbox.
+   */
+  attachmentsFollowPdfDefault?: boolean;
   /**
    * The client the document is for: the dialog lists their contacts to tick for To and Cc (FreshBooks:
    * choose which of the client's contacts get the email).
@@ -203,6 +214,23 @@ const EMAIL_KINDS: Record<string, DocumentEmailKind> = {
  * Email dialog used to send invoices, estimates, proposals and statements:
  * To, Cc, Subject, Message and an "Attach PDF" checkbox.
  */
+/** Resolves the `includeAttachments` payload value for SendEmailModal submission. */
+export function resolvedIncludeAttachments(
+  attachmentCount: number | undefined,
+  hasPendingAttachments: boolean | undefined,
+  includeAttachments: boolean,
+  attachmentsError?: boolean,
+  options?: { followPdfDefault?: boolean; userEdited?: boolean },
+): boolean | undefined {
+  if (attachmentCount === undefined && !hasPendingAttachments && !attachmentsError) {
+    return undefined;
+  }
+  if (options?.followPdfDefault && !options.userEdited) {
+    return undefined;
+  }
+  return includeAttachments;
+}
+
 export function SendEmailModal(props: SendEmailModalProps) {
   if (!props.open) return null;
   return <EmailForm key={`${props.documentType}:${props.documentNumber}`} {...props} />;
@@ -222,6 +250,10 @@ function EmailForm({
   defaultSubject,
   defaultMessage,
   attachmentCount,
+  hasPendingAttachments,
+  attachmentsLoading,
+  attachmentsError,
+  attachmentsFollowPdfDefault,
   clientSourceId,
   onSent,
 }: SendEmailModalProps) {
@@ -361,7 +393,9 @@ function EmailForm({
   const subject = editedSubject ?? initialSubject();
   const message = editedMessage ?? initialMessage();
   const attachPdf = editedPdf ?? templates?.attachPdf ?? true;
-  const [includeAttachments, setIncludeAttachments] = useState(true);
+  const [editedIncludeAttachments, setIncludeAttachments] = useState<boolean>();
+  const includeAttachments =
+    editedIncludeAttachments ?? (attachmentsFollowPdfDefault ? attachPdf : true);
   const [sending, setSending] = useState(false);
   const lock = useLockWhileSaving(sending);
   // Every control is off while it sends: focus stays on the dialog, not on the page behind it.
@@ -383,7 +417,7 @@ function EmailForm({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (inFlight.current) return;
+    if (inFlight.current || attachmentsLoading) return;
     if (!to.trim()) {
       setError("Please enter a recipient email address.");
       return;
@@ -401,7 +435,16 @@ function EmailForm({
           subject,
           message,
           attachPdf,
-          includeAttachments: attachmentCount === undefined ? undefined : includeAttachments,
+          includeAttachments: resolvedIncludeAttachments(
+            attachmentCount,
+            hasPendingAttachments,
+            includeAttachments,
+            attachmentsError,
+            {
+              followPdfDefault: attachmentsFollowPdfDefault,
+              userEdited: editedIncludeAttachments !== undefined,
+            },
+          ),
         });
         email = assertEmailDelivered(res);
       } else {
@@ -711,33 +754,43 @@ function EmailForm({
                 <Paperclip size={15} style={{ color: "var(--text-muted)" }} />
                 <span>Attach {docName} as a PDF</span>
               </label>
-              {attachmentCount ? (
-                <label
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 9,
-                    cursor: "pointer",
-                    fontSize: 13.5,
-                    fontWeight: 500,
-                    padding: "8px 12px",
-                    marginTop: 8,
-                    background: "var(--surface-subtle)",
-                    border: "1px solid var(--border)",
-                    borderRadius: 6,
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    className="ui-checkbox"
-                    checked={includeAttachments}
-                    onChange={(e) => setIncludeAttachments(e.target.checked)}
-                  />
-                  <Paperclip size={15} style={{ color: "var(--text-muted)" }} />
-                  <span>
-                    Include {attachmentCount} {attachmentCount === 1 ? "attachment" : "attachments"}
-                  </span>
-                </label>
+              {attachmentCount || hasPendingAttachments || attachmentsError ? (
+                <>
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 9,
+                      cursor: "pointer",
+                      fontSize: 13.5,
+                      fontWeight: 500,
+                      padding: "8px 12px",
+                      marginTop: 8,
+                      background: "var(--surface-subtle)",
+                      border: "1px solid var(--border)",
+                      borderRadius: 6,
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      className="ui-checkbox"
+                      checked={includeAttachments}
+                      onChange={(e) => setIncludeAttachments(e.target.checked)}
+                    />
+                    <Paperclip size={15} style={{ color: "var(--text-muted)" }} />
+                    <span>
+                      {hasPendingAttachments || attachmentsError
+                        ? "Include attachments"
+                        : `Include ${attachmentCount} ${attachmentCount === 1 ? "attachment" : "attachments"}`}
+                    </span>
+                  </label>
+                  {attachmentsError && (
+                    <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                      Couldn&apos;t load the attachment count; uncheck above to send without
+                      attachments.
+                    </div>
+                  )}
+                </>
               ) : null}
             </div>
 
@@ -745,9 +798,17 @@ function EmailForm({
               <button type="button" className="btn" onClick={handleClose} disabled={sending}>
                 Cancel
               </button>
-              <button type="submit" className="btn primary" disabled={sending}>
+              <button
+                type="submit"
+                className="btn primary"
+                disabled={sending || attachmentsLoading}
+              >
                 <Send size={15} />
-                {sending ? "Sending…" : `Send ${docName}`}
+                {sending
+                  ? "Sending…"
+                  : attachmentsLoading
+                    ? "Loading attachments…"
+                    : `Send ${docName}`}
               </button>
             </div>
           </form>

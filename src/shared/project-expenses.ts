@@ -21,6 +21,8 @@ export type ProjectExpenseRow = {
   category_name?: string | null;
   date?: string | null;
   notes?: string | null;
+  /** Set by server queries when the expense has a stored receipt file ready to attach. */
+  has_stored_receipt?: boolean | number | null;
 };
 
 /** True for an expense that can still be billed: billable, not personal, not deleted, not on an invoice. */
@@ -57,6 +59,7 @@ export function unbilledExpenseLines(expenses: ProjectExpenseRow[], currency: st
       unitCost: expenseBilledAmount(e, currency),
       modernTimeEntries: [] as string[],
       expenseSourceId: String(e.source_id ?? e.sourceId ?? ""),
+      ...(e.has_stored_receipt !== undefined ? { hasReceipt: Boolean(e.has_stored_receipt) } : {}),
     };
   });
   return { lines, otherCurrency: rows.length - inCurrency.length };

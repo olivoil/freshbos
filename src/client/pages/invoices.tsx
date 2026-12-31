@@ -399,6 +399,7 @@ export function InvoicesPage() {
   const [paymentModalInv, setPaymentModalInv] = useState<InvoiceRow | null>(null);
   const [showExport, setShowExport] = useState(false);
   const [emailModalInv, setEmailModalInv] = useState<InvoiceRow | null>(null);
+  const emailModalAttachments = useDocumentAttachments("invoice", emailModalInv?.sourceId);
   const [showImportModal, setShowImportModal] = useState(false);
 
   // The list is filtered, sorted and paged on the server (src/server/ops/domain-list-pages.ts),
@@ -1211,7 +1212,11 @@ export function InvoicesPage() {
           )}
           amount={emailModalInv.amount}
           currencyCode={emailModalInv.currencyCode ?? defaultCurrency()}
-          onSent={async ({ to, cc, subject, message, attachPdf }) => {
+          attachmentCount={emailModalAttachments.data?.length ?? 0}
+          attachmentsLoading={emailModalAttachments.isLoading}
+          attachmentsError={emailModalAttachments.isError}
+          attachmentsFollowPdfDefault={true}
+          onSent={async ({ to, cc, subject, message, attachPdf, includeAttachments }) => {
             const sendRes = await postResourceAction(
               "invoices",
               emailModalInv.sourceId,
@@ -1222,6 +1227,7 @@ export function InvoicesPage() {
                 subject,
                 message,
                 attachPdf,
+                ...(includeAttachments === undefined ? {} : { includeAttachments }),
               },
             );
             qc.invalidateQueries({ queryKey: ["resources", "invoices"] });
@@ -2464,6 +2470,8 @@ export function InvoiceDetailPage() {
           currency,
         )}
         attachmentCount={attachments.data?.length ?? 0}
+        attachmentsLoading={attachments.isLoading}
+        attachmentsError={attachments.isError}
         onSent={async ({ to, cc, subject, message, attachPdf, includeAttachments }) => {
           const sendRes = await postResourceAction("invoices", inv.sourceId, "send_by_email", {
             to,

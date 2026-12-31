@@ -15,6 +15,7 @@ export type UnbilledPreviewLine = {
   modernTimeEntries?: string[];
   projectSourceId?: string | null;
   expenseSourceId?: string | null;
+  hasReceipt?: boolean;
   flatRate?: "full" | "rest";
   rateSource?: string;
 };
@@ -72,7 +73,11 @@ export function unbilledCandidates(
 }
 
 /** Editor lines for the picked candidates, keeping the links the server bills them by. */
-export function candidatesToPaperLines(picked: UnbilledCandidate[], now = Date.now()) {
+export function candidatesToPaperLines(
+  picked: UnbilledCandidate[],
+  now = Date.now(),
+  options: { includeReceipts?: boolean } = {},
+) {
   return picked.map((c, i): PaperLineItem => ({
     id: `line-${now}-u${i}`,
     name: c.line.name,
@@ -84,9 +89,19 @@ export function candidatesToPaperLines(picked: UnbilledCandidate[], now = Date.n
     ...(c.line.projectSourceId ? { projectSourceId: c.line.projectSourceId } : {}),
     ...(c.line.flatRate ? { flatRate: c.line.flatRate } : {}),
     ...(c.kind === "expense" && c.line.expenseSourceId
-      ? { expenseSourceId: c.line.expenseSourceId }
+      ? {
+          expenseSourceId: c.line.expenseSourceId,
+          ...(options.includeReceipts && c.line.hasReceipt ? { includeReceipt: true } : {}),
+        }
       : {}),
   }));
+}
+
+/** Clears one-shot `includeReceipt` flags from lines once an invoice save has succeeded. */
+export function clearPendingReceiptFlags(lines: PaperLineItem[]): PaperLineItem[] {
+  return lines.some((l) => l.includeReceipt !== undefined)
+    ? lines.map(({ includeReceipt: _cleared, ...rest }) => rest)
+    : lines;
 }
 
 /** Replaces the editor's single empty starter line, else appends. */

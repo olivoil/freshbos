@@ -639,7 +639,7 @@ const TOOLS: ToolDef[] = [
       properties: {
         data: {
           type: "object",
-          description: `Invoice fields (e.g. clientSourceId, invoiceNumber, createDate, dueDate (defaults to the client's payment terms, else Settings → Invoices), currencyCode, notes, terms, lines, clientRequestId). ${DOCUMENT_LINES}`,
+          description: `Invoice fields (e.g. clientSourceId, invoiceNumber, createDate, dueDate (defaults to the client's payment terms, else Settings → Invoices), currencyCode, notes, terms, lines, includeExpenseReceipts (boolean: attach stored receipts of billed expense lines to the invoice; lines can also set includeReceipt: true/false), clientRequestId). ${DOCUMENT_LINES}`,
         },
         clientRequestId: CLIENT_REQUEST_ID_SCHEMA,
       },
@@ -663,7 +663,7 @@ const TOOLS: ToolDef[] = [
         sourceId: { type: "string", description: "Invoice sourceId" },
         data: {
           type: "object",
-          description: `Invoice fields to update. Sent lines replace all of them. ${DOCUMENT_LINES}`,
+          description: `Invoice fields to update. Sent lines replace all of them. Pass includeExpenseReceipts: true (or includeReceipt: true on a billed expense line) to attach stored receipts of billed expenses to the invoice. ${DOCUMENT_LINES}`,
         },
       },
       required: ["sourceId", "data"],
@@ -1252,6 +1252,17 @@ const TOOLS: ToolDef[] = [
           description:
             "How time appears on the invoice: detailed (one line per entry, the default), grouped (one line per service, listing each entry) or simple (one line per project)",
         },
+        includeExpenses: {
+          type: "string",
+          enum: ["all", "projects", "none"],
+          description:
+            "Whether to include unbilled billable expenses for clientSourceId (requires clientSourceId): all, projects (only expenses on selected project), or none",
+        },
+        includeExpenseReceipts: {
+          type: "boolean",
+          description:
+            "Defaults false. When includeExpenses is set, attach stored receipts of included expenses as client-visible invoice attachments",
+        },
         clientRequestId: CLIENT_REQUEST_ID_SCHEMA,
       },
     },
@@ -1274,6 +1285,8 @@ const TOOLS: ToolDef[] = [
             "rebill",
             "preview",
             "format",
+            "includeExpenses",
+            "includeExpenseReceipts",
             "clientRequestId",
           ]
             .filter((k) => args[k] !== undefined)

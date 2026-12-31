@@ -70,12 +70,25 @@ describe("the review body", () => {
       dateTo: "2026-11-30",
       projectSourceIds: ["p-1", ""],
       includeExpenses: "projects",
+      includeExpenseReceipts: true,
       format: "detailed",
     });
-    // Every project: no list, so time on any project is billed.
+    // Every project: no list, so time on any project is billed, with receipts on by default.
     expect(reviewBody("c-1", DEFAULT_REVIEW, "2026-12-18")).toEqual({
       clientSourceId: "c-1",
       includeExpenses: "all",
+      includeExpenseReceipts: true,
+      format: "detailed",
+    });
+    // Unticking Include receipts or picking No expenses omits includeExpenseReceipts.
+    expect(reviewBody("c-1", { ...DEFAULT_REVIEW, includeReceipts: false }, "2026-12-18")).toEqual({
+      clientSourceId: "c-1",
+      includeExpenses: "all",
+      format: "detailed",
+    });
+    expect(reviewBody("c-1", { ...DEFAULT_REVIEW, expenses: "none" }, "2026-12-18")).toEqual({
+      clientSourceId: "c-1",
+      includeExpenses: "none",
       format: "detailed",
     });
   });

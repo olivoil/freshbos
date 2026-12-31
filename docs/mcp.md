@@ -142,6 +142,16 @@ On invoices, estimates, credit notes and recurring templates, send `taxName1: "G
 even for a tax saved in Settings. On these lines, `taxAmount1` and `taxAmount2` also mean percentages.
 On expenses and bills, those fields are money.
 
+When creating or updating an invoice with billed expense lines (`expenseSourceId`), receipt
+attachment defaults off. Pass `includeExpenseReceipts: true` (or `includeReceipt: true` on
+individual expense lines) to attach those expenses' stored receipts to the invoice. Attached
+receipts become ordinary invoice attachments that clients can download from the invoice and portal,
+and are sent with invoice emails unless excluded. Once attached, they are independent of the
+expense: removing an expense line or replacing/detaching the expense's receipt does not remove or
+replace the invoice attachment — remove it from the invoice's attachments separately.
+`generate_invoice_from_time` accepts `includeExpenses` (`"all"`, `"projects"`, or `"none"`) — which
+requires `clientSourceId` — and `includeExpenseReceipts: true` (also off by default).
+
 ### Expenses & Payments
 
 - `list_expenses`, `get_expense`, `create_expense`, `update_expense`, `find_duplicate_expenses`

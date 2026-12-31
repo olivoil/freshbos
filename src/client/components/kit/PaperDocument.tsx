@@ -31,7 +31,7 @@ import { computeDocumentTotals } from "../../pages/documents/totals";
 import { isValidHex } from "../../pages/settings/options";
 import { currencyOptions } from "../../pages/documents/locale";
 import { splitBilledWork } from "../../pages/documents/recurring-template";
-import { appendLines } from "../../pages/documents/unbilled-lines";
+import { appendLines, clearPendingReceiptFlags } from "../../pages/documents/unbilled-lines";
 import {
   documentProjectId,
   prefilledPoNumber,
@@ -146,6 +146,8 @@ export interface PaperLineItem {
   projectName?: string;
   /** The billable expense this line rebills. Kept on save; removing the line unbills the expense. */
   expenseSourceId?: string;
+  /** Attach this billed expense's stored receipt to the invoice when saved. */
+  includeReceipt?: boolean;
   /** The late fee line added to an overdue invoice: not discounted, and left out of a percentage deposit. */
   lateFee?: boolean;
   /** The line the importer added for a difference in the source total: not discounted. Kept on save. */
@@ -2108,10 +2110,17 @@ export function PaperDocumentEditor({
   // Unsaved changes (#523): the document as it was when the person first touched the editor (after
   // the client, currency and settings have loaded in), compared with the document now.
   // The business details are saved on their own (EditBusinessModal), not with the document.
-  const docKey = JSON.stringify([{ ...buildPayload(), company: undefined }, settingsValue]);
+  const docPayload = buildPayload();
+  const docKey = JSON.stringify([{ ...docPayload, company: undefined }, settingsValue]);
+  const savedDocKey = JSON.stringify([
+    { ...docPayload, lines: clearPendingReceiptFlags(docPayload.lines), company: undefined },
+    settingsValue,
+  ]);
+  const savedKeyAfterMark = useRef(savedDocKey);
   useEffect(() => {
     currentKey.current = docKey;
-  }, [docKey]);
+    savedKeyAfterMark.current = savedDocKey;
+  }, [docKey, savedDocKey]);
   const markStart = () => {
     if (savedKey.current === null) savedKey.current = currentKey.current;
   };
@@ -2124,7 +2133,9 @@ export function PaperDocumentEditor({
     if (!saveControl) return;
     saveControl.current = {
       markSaved: () => {
-        savedKey.current = currentKey.current;
+        setLines((prev) => clearPendingReceiptFlags(prev));
+        savedKey.current = savedKeyAfterMark.current;
+        currentKey.current = savedKeyAfterMark.current;
       },
     };
     return () => {

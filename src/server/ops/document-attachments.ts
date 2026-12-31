@@ -19,21 +19,34 @@
  * is uploaded first (`uploadBillDocument`, POST /api/bills/uploads), read by bill scanning, then
  * attached once the bill is saved (`attachBillDocument`).
  */
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { z } from "zod";
-import { bills, estimates, fileLinks, files, invoices } from "../../db/schema";
-import { getResource } from "../repositories/resources";
+import { bills, estimates, fileLinks, files, invoiceLines, invoices } from "../../db/schema";
+import { getResource, unwrapBody } from "../repositories/resources";
 import type { FileStorage } from "../file-storage";
 import { resolveEmailTransportConfig } from "../services/email-service";
 import { emailAttachmentAllowance, emailTooLarge } from "../services/email-size";
 import {
   DOCUMENT_ATTACHMENT_RELATION,
   detachDocumentAttachment,
+  expenseReceiptFiles,
   linkFileToEntity,
   listDocumentAttachments,
+  MAX_DOCUMENT_ATTACHMENTS,
+  selectExpenseReceiptIds,
 } from "../repositories/files";
-import type { AttachmentOwnerKind, DocumentAttachment } from "../repositories/files";
-import { storeUpload } from "./domain-files";
+import type {
+  AttachmentOwnerKind,
+  DocumentAttachment,
+  StoredReceiptFile,
+} from "../repositories/files";
+import {
+  assertFileAllowed,
+  newStorageKey,
+  recordStoredFile,
+  sha256Hex,
+  storeUpload,
+} from "./domain-files";
 import {
   finishProjectUpload,
   MAX_PROJECT_FILES,
@@ -42,7 +55,7 @@ import {
   startProjectUpload,
 } from "./project-file-uploads";
 import type { StoredFileLocation } from "./project-file-uploads";
-import { asClientError, PathId } from "./domain-shared";
+import { asClientError, PathId, requirePermission } from "./domain-shared";
 import { assertVisible, canSeeClient, scopeWriteBody } from "./record-scope";
 import { defineOp, OpError } from "./types";
 
@@ -58,8 +71,7 @@ export const AttachmentUploadInput = DocumentRefInput.extend({
 });
 
 /** Most files one document can carry: keeps emails and the portal list a sensible size. */
-export const MAX_DOCUMENT_ATTACHMENTS = 20;
-export { MAX_PROJECT_FILES };
+export { MAX_DOCUMENT_ATTACHMENTS, MAX_PROJECT_FILES };
 
 const LABEL: Record<AttachmentOwnerKind, string> = {
   invoice: "Invoice",
@@ -415,3 +427,290 @@ export const attachBillDocument = defineOp({
     return { ok: true as const };
   },
 });
+
+// ---------------------------------------------------------------------------
+// Copying billed expenses' stored receipts into invoice-owned attachments
+// ---------------------------------------------------------------------------
+
+type ReceiptSourceRef = { expenseSourceId: string; fileSourceId: string };
+
+type StagedReceiptCopy = {
+  sources: ReceiptSourceRef[];
+  key: string;
+  filename: string;
+  mediaType: string;
+  byteLength: number;
+  sha256: string;
+};
+
+function sameIdSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const id of a) if (!b.has(id)) return false;
+  return true;
+}
+
+function mergeSources(target: ReceiptSourceRef[], incoming: readonly ReceiptSourceRef[]) {
+  for (const ref of incoming) {
+    if (
+      !target.some(
+        (existing) =>
+          existing.expenseSourceId === ref.expenseSourceId &&
+          existing.fileSourceId === ref.fileSourceId,
+      )
+    ) {
+      target.push(ref);
+    }
+  }
+}
+
+function existingInvoiceAttachments(db: OpContext["db"], invoiceSourceId: string) {
+  const rows = db
+    .select({ sourceId: files.sourceId, sha256: files.sha256 })
+    .from(fileLinks)
+    .innerJoin(files, eq(files.sourceId, fileLinks.fileSourceId))
+    .where(
+      and(
+        eq(fileLinks.entityType, "invoice"),
+        eq(fileLinks.entitySourceId, invoiceSourceId),
+        eq(fileLinks.relation, DOCUMENT_ATTACHMENT_RELATION),
+      ),
+    )
+    .all();
+  return {
+    count: rows.length,
+    sourceIds: new Set(rows.map((r) => r.sourceId).filter(Boolean)),
+    sha256s: new Set(rows.map((r) => r.sha256).filter((s): s is string => Boolean(s))),
+  };
+}
+
+function attachmentLimitError(existingCount: number, addingCount: number): OpError {
+  return new OpError(
+    400,
+    `An invoice can have at most ${MAX_DOCUMENT_ATTACHMENTS} attachments (attaching ${addingCount} receipt${addingCount === 1 ? "" : "s"} to ${existingCount} existing would exceed the limit). Remove existing attachments, or remove the added expense lines and re-add them with "Include receipts" unchecked.`,
+  );
+}
+
+export type StagedExpenseReceiptCopies = {
+  /** Records the copied files rows and links them to the invoice inside its SQLite transaction. */
+  commit: (invoiceSourceId: string) => void;
+  /** Marks the surrounding SQLite transaction as committed so `cleanup()` keeps linked copies. */
+  confirm: () => void;
+  /** Deletes staged copies that were not committed to SQLite (call in `finally`). */
+  cleanup: () => Promise<void>;
+};
+
+/**
+ * Authorizes, deduplicates, checks the 20-attachment cap, and stages storage copies of stored
+ * expense receipts requested on an invoice create, update, or `generate_invoice` action. Processes
+ * one receipt at a time to keep memory bounded within the Durable Object isolate limit. Each copy
+ * becomes an independent invoice-owned attachment (`files` + `file_links`, linked only to the
+ * invoice) so invoice and expense lifecycles and permissions remain completely isolated.
+ */
+export async function prepareExpenseReceiptCopies(
+  ctx: OpContext,
+  body: Record<string, unknown>,
+  existing?: { sourceId: string; visibilityState?: unknown; lines?: unknown },
+): Promise<StagedExpenseReceiptCopies | null> {
+  if (existing && Number(existing.visibilityState ?? 0) === 1) return null;
+  const unwrapped = unwrapBody(body, "invoices");
+  const existingLines = Array.isArray(existing?.lines)
+    ? (existing.lines as Array<{ name?: unknown; expenseSourceId?: unknown }>)
+    : [];
+  const expenseIds = selectExpenseReceiptIds(unwrapped, existingLines);
+  if (expenseIds.length === 0) return null;
+
+  if (ctx.session) {
+    requirePermission(ctx, "POST", "/api/invoices/_/attachments");
+    requirePermission(ctx, "GET", "/api/expenses");
+  }
+
+  const perExpense: Array<{ ref: ReceiptSourceRef; file: StoredReceiptFile }> = [];
+  const observedFileIdsByExpense = new Map<string, Set<string>>();
+  const authorizedFileIds = new Set<string>();
+  for (const expId of expenseIds) {
+    const row = ctx.sqlite.prepare("SELECT * FROM expenses WHERE source_id = ?").get(expId) as
+      | Record<string, unknown>
+      | undefined;
+    if (ctx.session) {
+      if (!row) throw new OpError(404, "Expense not found");
+      assertVisible(ctx, "expenses", row);
+    } else if (!row) {
+      continue;
+    }
+    const receiptFiles = expenseReceiptFiles(ctx.db, expId);
+    const observedIds = new Set<string>();
+    for (const file of receiptFiles) {
+      if (ctx.session && !authorizedFileIds.has(file.sourceId)) {
+        assertFileAllowed(ctx, file.sourceId, "read");
+        authorizedFileIds.add(file.sourceId);
+      }
+      observedIds.add(file.sourceId);
+      perExpense.push({ ref: { expenseSourceId: expId, fileSourceId: file.sourceId }, file });
+    }
+    observedFileIdsByExpense.set(expId, observedIds);
+  }
+  if (perExpense.length === 0) return null;
+
+  const existingAtt = existing?.sourceId
+    ? existingInvoiceAttachments(ctx.db, existing.sourceId)
+    : { count: 0, sourceIds: new Set<string>(), sha256s: new Set<string>() };
+
+  // Deduplicate by sourceId and pre-stored sha256 before reading bytes, tracking every requesting
+  // (expenseSourceId, fileSourceId) pair so commit verifies the receipt relationship still holds.
+  const candidatesBySource = new Map<
+    string,
+    { sources: ReceiptSourceRef[]; file: StoredReceiptFile }
+  >();
+  const candidatesBySha = new Map<
+    string,
+    { sources: ReceiptSourceRef[]; file: StoredReceiptFile }
+  >();
+  const candidates: Array<{ sources: ReceiptSourceRef[]; file: StoredReceiptFile }> = [];
+  for (const { ref, file } of perExpense) {
+    if (existingAtt.sourceIds.has(file.sourceId)) continue;
+    if (file.sha256 && existingAtt.sha256s.has(file.sha256)) continue;
+    const prev =
+      candidatesBySource.get(file.sourceId) ??
+      (file.sha256 ? candidatesBySha.get(file.sha256) : undefined);
+    if (prev) {
+      mergeSources(prev.sources, [ref]);
+      continue;
+    }
+    const entry = { sources: [ref], file };
+    candidatesBySource.set(file.sourceId, entry);
+    if (file.sha256) candidatesBySha.set(file.sha256, entry);
+    candidates.push(entry);
+  }
+  if (candidates.length === 0) return null;
+
+  // Process one receipt at a time so at most one receipt buffer is in memory at once. Track every
+  // attempted storage key before calling `put` so partial/ambiguous write failures are cleaned up.
+  const staged: StagedReceiptCopy[] = [];
+  const stagedBySha = new Map<string, StagedReceiptCopy>();
+  const attemptedKeys: string[] = [];
+  const linkedKeys = new Set<string>();
+  let txCommitted = false;
+  const deleteKeys = async (keys: string[]) => {
+    if (!ctx.storage.delete) return;
+    for (const key of keys) {
+      await ctx.storage.delete(key).catch((err) => {
+        console.error("[BosBooks] Failed to delete staged receipt copy", key, err);
+      });
+    }
+  };
+
+  try {
+    for (const { sources, file } of candidates) {
+      const obj = await ctx.storage.get(file.localPath);
+      if (!obj) {
+        throw new OpError(
+          409,
+          `Could not attach receipt "${file.originalFilename || file.sourceId}" because its file is missing from storage. Re-upload the receipt on the expense, or save without "Include receipts".`,
+        );
+      }
+      const bytes = await readAll(obj.body);
+      const sha256 = await sha256Hex(bytes);
+      if (existingAtt.sha256s.has(sha256)) continue;
+      const prev = stagedBySha.get(sha256);
+      if (prev) {
+        mergeSources(prev.sources, sources);
+        continue;
+      }
+      if (existingAtt.count + staged.length + 1 > MAX_DOCUMENT_ATTACHMENTS) {
+        throw attachmentLimitError(existingAtt.count, staged.length + 1);
+      }
+      const mediaType =
+        file.mediaType === "image/jpg"
+          ? "image/jpeg"
+          : file.mediaType || "application/octet-stream";
+      const key = newStorageKey(mediaType);
+      attemptedKeys.push(key);
+      await ctx.storage.put(key, bytes, mediaType);
+      const entry: StagedReceiptCopy = {
+        sources: [...sources],
+        key,
+        filename: file.originalFilename || "receipt",
+        mediaType,
+        byteLength: bytes.byteLength,
+        sha256,
+      };
+      stagedBySha.set(sha256, entry);
+      staged.push(entry);
+    }
+  } catch (err) {
+    await deleteKeys(attemptedKeys);
+    throw err;
+  }
+  if (staged.length === 0) return null;
+
+  return {
+    commit(invoiceSourceId: string) {
+      const billedExpenseIds = new Set(
+        ctx.db
+          .select({ expenseSourceId: invoiceLines.expenseSourceId })
+          .from(invoiceLines)
+          .where(eq(invoiceLines.invoiceSourceId, invoiceSourceId))
+          .all()
+          .map((r) => r.expenseSourceId)
+          .filter((id): id is string => Boolean(id)),
+      );
+      // Verify inside the transaction that each billed expense still has the same stored receipts
+      // observed before async staging, so a concurrent receipt replacement cannot attach a stale
+      // copy.
+      const currentFileIdsByExpense = new Map<string, Set<string>>();
+      for (const [expId, observedIds] of observedFileIdsByExpense) {
+        if (!billedExpenseIds.has(expId)) continue;
+        const currentIds = new Set(expenseReceiptFiles(ctx.db, expId).map((f) => f.sourceId));
+        if (!sameIdSet(observedIds, currentIds)) {
+          throw new OpError(
+            409,
+            "An expense receipt changed while saving the invoice. Review the invoice and try saving again.",
+            { conflict: true },
+          );
+        }
+        currentFileIdsByExpense.set(expId, currentIds);
+      }
+      const current = existingInvoiceAttachments(ctx.db, invoiceSourceId);
+      const toLink = staged.filter(
+        (s) =>
+          s.sources.some((ref) =>
+            currentFileIdsByExpense.get(ref.expenseSourceId)?.has(ref.fileSourceId),
+          ) && !current.sha256s.has(s.sha256),
+      );
+      if (toLink.length === 0) return;
+      if (current.count + toLink.length > MAX_DOCUMENT_ATTACHMENTS) {
+        throw attachmentLimitError(current.count, toLink.length);
+      }
+      for (const item of toLink) {
+        const fileSourceId = recordStoredFile(ctx.db, {
+          key: item.key,
+          filename: item.filename,
+          mediaType: item.mediaType,
+          byteLength: item.byteLength,
+          sha256: item.sha256,
+          rawJson: {
+            origin: "upload",
+            entityType: "invoice",
+            entitySourceId: invoiceSourceId,
+          },
+        });
+        linkFileToEntity(ctx.db, {
+          fileSourceId,
+          entityType: "invoice",
+          entitySourceId: invoiceSourceId,
+          relation: DOCUMENT_ATTACHMENT_RELATION,
+        });
+        linkedKeys.add(item.key);
+      }
+    },
+    confirm() {
+      txCommitted = true;
+    },
+    async cleanup() {
+      const keysToDelete = txCommitted
+        ? attemptedKeys.filter((key) => !linkedKeys.has(key))
+        : attemptedKeys;
+      await deleteKeys(keysToDelete);
+    },
+  };
+}
