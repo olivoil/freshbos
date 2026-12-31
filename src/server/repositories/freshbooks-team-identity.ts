@@ -12,7 +12,7 @@
  */
 import { eq } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
-import { genericResources, sourceRecords, users } from "../../db/schema";
+import { genericResources, memberships, sourceRecords, users } from "../../db/schema";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -39,12 +39,18 @@ export function freshbooksIdentityToUser(db: DatabaseClient): Map<string, string
   const map = new Map<string, string>();
   let allUsers: Array<{
     sourceId: string;
+    identityUuid: string | null;
     email: string | null;
     rawJson: unknown;
   }> = [];
   try {
     allUsers = db
-      .select({ sourceId: users.sourceId, email: users.email, rawJson: users.rawJson })
+      .select({
+        sourceId: users.sourceId,
+        identityUuid: users.identityUuid,
+        email: users.email,
+        rawJson: users.rawJson,
+      })
       .from(users)
       .all();
   } catch {
@@ -52,6 +58,51 @@ export function freshbooksIdentityToUser(db: DatabaseClient): Map<string, string
   }
 
   const bySource = new Map(allUsers.map((u) => [u.sourceId, u]));
+  // Native BosBooks ids (user sourceId, membership sourceId, identityUuid) always take precedence
+  // over a FreshBooks alias, matching memberRateBook and buildMemberRecord so an alias can never
+  // hijack another member.
+  const nativeOwner = new Map<string, string>();
+  for (const u of allUsers) {
+    if (u.sourceId) nativeOwner.set(u.sourceId, u.sourceId);
+  }
+  const usersWithMembership = new Set<string>();
+  try {
+    for (const m of db
+      .select({
+        id: memberships.id,
+        userSourceId: memberships.userSourceId,
+        rawJson: memberships.rawJson,
+      })
+      .from(memberships)
+      .all()) {
+      if (!bySource.has(m.userSourceId)) continue;
+      usersWithMembership.add(m.userSourceId);
+      const mRaw = parse(m.rawJson);
+      const rawSid = mRaw.sourceId ?? mRaw.id;
+      const sid = rawSid !== null && rawSid !== undefined ? String(rawSid) : `mem-${m.id}`;
+      if (sid && !nativeOwner.has(sid)) nativeOwner.set(sid, m.userSourceId);
+    }
+  } catch {
+    // No memberships table yet.
+  }
+  for (const u of allUsers) {
+    if (usersWithMembership.has(u.sourceId)) continue;
+    const uRaw = parse(u.rawJson);
+    if (uRaw.deleted === true || uRaw.vis_state === 2) continue;
+    const generated = `team-${u.sourceId}`;
+    if (!nativeOwner.has(generated)) nativeOwner.set(generated, u.sourceId);
+  }
+  for (const u of allUsers) {
+    if (u.identityUuid && !nativeOwner.has(u.identityUuid)) {
+      nativeOwner.set(u.identityUuid, u.sourceId);
+    }
+  }
+  const canAlias = (identity: string, userId: string) => {
+    if (!identity || !userId || userId === identity || map.has(identity)) return false;
+    const owner = nativeOwner.get(identity);
+    return !owner || owner === userId;
+  };
+
   const byEmail = new Map<string, string>();
   const byTeamUuid = new Map<string, string>();
   for (const u of allUsers) {
@@ -61,7 +112,7 @@ export function freshbooksIdentityToUser(db: DatabaseClient): Map<string, string
     const uuid = text(raw.freshbooks_team_member_uuid);
     if (uuid && !byTeamUuid.has(uuid)) byTeamUuid.set(uuid, u.sourceId);
     const saved = text(raw.freshbooks_identity_id);
-    if (saved && !map.has(saved) && saved !== u.sourceId) map.set(saved, u.sourceId);
+    if (saved && canAlias(saved, u.sourceId)) map.set(saved, u.sourceId);
   }
 
   const link = (rawValue: unknown, sourceId: string) => {
@@ -76,8 +127,7 @@ export function freshbooksIdentityToUser(db: DatabaseClient): Map<string, string
       byTeamUuid.get(uuid) ??
       (email ? byEmail.get(email) : undefined) ??
       null;
-    if (!userId || userId === identity) return;
-    if (!map.has(identity)) map.set(identity, userId);
+    if (userId && canAlias(identity, userId)) map.set(identity, userId);
   };
 
   try {
