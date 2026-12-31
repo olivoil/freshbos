@@ -61,6 +61,7 @@ import {
   recomputeInvoiceBalances,
 } from "../repositories/resources";
 import { assertDateUnlocked } from "../repositories/lock-date";
+import { booksChanged } from "../repositories/request-cache";
 import { businessDate } from "../settings-store";
 import {
   assertPaymentAmountChangeable,
@@ -446,6 +447,9 @@ export function applyStripeRefunds(
       .set({ amount: amountText, rawJson: raw })
       .where(eq(payments.sourceId, payment.sourceId))
       .run();
+    // Reports kept between requests (Balance Sheet, Trial Balance) must see the refund, even when
+    // it is first recorded by a GET (the Refund window syncing a refund made in Stripe's dashboard).
+    if (deltaMinor !== 0 || extrasChange || appliedMinor !== prevAppliedMinor) booksChanged(db);
 
     for (const e of extras) {
       if (!e.changes) continue;
