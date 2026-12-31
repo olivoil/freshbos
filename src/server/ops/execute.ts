@@ -31,11 +31,10 @@ import { assertDemoLines, countDemoWrite } from "../demo/limits";
 import { assertDemoAllows } from "../demo/policy";
 import { ops } from "./index";
 import type { OpName } from "./index";
+import { INACTIVE_STATUSES } from "./session";
 import { OpError } from "./types";
 import type { OpContext, OpResult, RequestMeta } from "./types";
 import { rateLimitIp } from "../client-ip";
-
-const INACTIVE_STATUSES = new Set(["Suspended", "Archived", "Deleted"]);
 
 /**
  * Requests to /api/mcp with no token or a bad one, per IP address per window. Only failed sign-ins

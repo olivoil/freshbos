@@ -148,6 +148,68 @@ function multipartBody(
   return form;
 }
 
+function trackedBodyStream() {
+  let read = false;
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        read = true;
+        controller.enqueue(PDF_BYTES);
+        controller.close();
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  return {
+    stream,
+    wasRead: () => read,
+  };
+}
+
+async function setupRestrictedAdmin(app: TestApp) {
+  const clientA = String(
+    (
+      await app.request("POST", "/api/resources/clients", {
+        organization: "Northwind Co",
+        email: "north@example.com",
+      })
+    ).json.data.sourceId,
+  );
+  const clientB = String(
+    (
+      await app.request("POST", "/api/resources/clients", {
+        organization: "Southwind Co",
+        email: "south@example.com",
+      })
+    ).json.data.sourceId,
+  );
+  const restricted = await addTeamMember(app, {
+    firstName: "Taylor",
+    lastName: "Admin",
+    email: "taylor@example.com",
+    role: "admin",
+    clientAccess: { mode: "specific", clientIds: [clientA] },
+  });
+  return { clientA, clientB, restricted };
+}
+
+async function uploadStreamToLink(
+  app: TestApp,
+  uploadUrl: string,
+  headers: Record<string, string> = {},
+) {
+  const tracked = trackedBodyStream();
+  const res = await app.app.request(uploadUrl, {
+    method: "POST",
+    headers,
+    body: tracked.stream,
+    // @ts-expect-error Node/undici requires duplex for ReadableStream request bodies.
+    duplex: "half",
+  });
+  const json = (await res.json().catch(() => ({}))) as any;
+  return { status: res.status, json, headers: res.headers, bodyRead: tracked.wasRead() };
+}
+
 async function uploadToLink(
   app: TestApp,
   uploadUrl: string,
@@ -696,134 +758,280 @@ describe("MCP expense receipt upload links", () => {
     expect(app.storage.objects.size).toBe(0);
   });
 
-  it("revalidates member status and Client Access between link creation and upload (and mid-flight)", async () => {
-    const app = await setupOwner();
-    const clientA = String(
-      (
-        await app.request("POST", "/api/resources/clients", {
-          organization: "Northwind Co",
-          email: "north@example.com",
-        })
-      ).json.data.sourceId,
-    );
-    const clientB = String(
-      (
-        await app.request("POST", "/api/resources/clients", {
-          organization: "Southwind Co",
-          email: "south@example.com",
-        })
-      ).json.data.sourceId,
-    );
-    const restricted = await addTeamMember(app, {
-      firstName: "Taylor",
-      lastName: "Admin",
-      email: "taylor@example.com",
-      role: "admin",
-      clientAccess: { mode: "specific", clientIds: [clientA] },
-    });
+  it("rejects unauthenticated, expired, used, and wrong-business requests without reading the body stream", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-04-10T12:00:00.000Z"));
 
-    // 1. Expense reassigned to out-of-scope client between mint and upload.
-    const exp1 = await createExpense(app, {
+    const app = await setupOwner();
+    const token = await createPat(app, { name: "Owner MCP" });
+    const expenseSourceId = await createExpense(app);
+
+    // Invalid token with oversized declared Content-Length and JSON content type still gets 404
+    // (never 413/415/400) and never pulls from the body stream.
+    const bad = await uploadStreamToLink(
+      app,
+      "https://books.example.com/api/mcp/uploads/bad-token-padding-1234567890",
+      {
+        "Content-Type": "application/json",
+        "Content-Length": String(MAX_UPLOAD_BYTES * 2),
+      },
+    );
+    expect(bad.status).toBe(404);
+    expect(bad.json.error).toBe(INVALID_UPLOAD_TOKEN_ERROR);
+    expect(bad.bodyRead).toBe(false);
+
+    // Overlong token string also gets 404 (not Zod 400) without reading the body.
+    const overlong = await uploadStreamToLink(
+      app,
+      `https://books.example.com/api/mcp/uploads/${"x".repeat(400)}`,
+      { "Content-Type": "multipart/form-data; boundary=---test" },
+    );
+    expect(overlong.status).toBe(404);
+    expect(overlong.json.error).toBe(INVALID_UPLOAD_TOKEN_ERROR);
+    expect(overlong.bodyRead).toBe(false);
+
+    // Unknown business ID on the per-business path does not read the body.
+    const badBiz = await uploadStreamToLink(
+      app,
+      "https://books.example.com/api/mcp/biz_deadbeef00/uploads/bad-token-padding-1234567890",
+      { "Content-Type": "multipart/form-data; boundary=---test" },
+    );
+    expect(badBiz.status).toBe(404);
+    expect(badBiz.json.error).toBe(INVALID_UPLOAD_TOKEN_ERROR);
+    expect(badBiz.bodyRead).toBe(false);
+
+    // Used token does not read the body.
+    const mintedUsed = await callUploadTool(app, token, { expenseSourceId });
+    expect(mintedUsed.isError).toBe(false);
+    const first = await uploadToLink(
+      app,
+      mintedUsed.data.uploadUrl,
+      multipartBody("first.pdf", PDF_BYTES, "application/pdf"),
+    );
+    expect(first.status).toBe(201);
+
+    const replay = await uploadStreamToLink(app, mintedUsed.data.uploadUrl, {
+      "Content-Type": "multipart/form-data; boundary=---test",
+    });
+    expect(replay.status).toBe(404);
+    expect(replay.json.error).toBe(INVALID_UPLOAD_TOKEN_ERROR);
+    expect(replay.bodyRead).toBe(false);
+
+    // Expired token does not read the body.
+    const mintedExpired = await callUploadTool(app, token, { expenseSourceId, replace: true });
+    expect(mintedExpired.isError).toBe(false);
+    vi.advanceTimersByTime(MCP_UPLOAD_TOKEN_TTL_MS + 1000);
+
+    const expired = await uploadStreamToLink(app, mintedExpired.data.uploadUrl, {
+      "Content-Type": "multipart/form-data; boundary=---test",
+    });
+    expect(expired.status).toBe(404);
+    expect(expired.json.error).toBe(INVALID_UPLOAD_TOKEN_ERROR);
+    expect(expired.bodyRead).toBe(false);
+  });
+
+  it("requires multipart/form-data on MCP upload links while leaving /api/files/upload JSON base64 intact", async () => {
+    const app = await setupOwner();
+    const token = await createPat(app, { name: "Owner MCP" });
+    const expenseSourceId = await createExpense(app);
+
+    const minted = await callUploadTool(app, token, { expenseSourceId });
+    expect(minted.isError).toBe(false);
+
+    // JSON/base64 payload is refused with 415 without reading the body stream.
+    const jsonAttempt = await uploadStreamToLink(app, minted.data.uploadUrl, {
+      "Content-Type": "application/json",
+    });
+    expect(jsonAttempt.status).toBe(415);
+    expect(jsonAttempt.json.error).toMatch(/multipart\/form-data/i);
+    expect(jsonAttempt.bodyRead).toBe(false);
+    expect(app.storage.objects.size).toBe(0);
+
+    // The single-use token was consumed by the authenticated attempt; replaying it gets 404.
+    const replayAfter415 = await uploadToLink(
+      app,
+      minted.data.uploadUrl,
+      multipartBody("retry.pdf", PDF_BYTES, "application/pdf"),
+    );
+    expect(replayAfter415.status).toBe(404);
+
+    // Existing /api/files/upload continues to accept JSON base64 uploads unchanged.
+    const legacy = await app.request("POST", "/api/files/upload", {
+      filename: "legacy.pdf",
+      base64: Buffer.from(PDF_BYTES).toString("base64"),
+      entityType: "expense",
+      entitySourceId: expenseSourceId,
+      relation: "receipt",
+    });
+    expect(legacy.status).toBe(201);
+  });
+
+  it("keeps the previous receipt intact and cleans up the new upload if replacement linking fails in SQLite", async () => {
+    const app = await setupOwner();
+    const token = await createPat(app, { name: "Owner MCP" });
+    const expenseSourceId = await createExpense(app);
+
+    // Attach initial receipt (PDF).
+    const firstMint = await callUploadTool(app, token, { expenseSourceId });
+    expect(firstMint.isError).toBe(false);
+    const firstUpload = await uploadToLink(
+      app,
+      firstMint.data.uploadUrl,
+      multipartBody("original.pdf", PDF_BYTES, "application/pdf"),
+    );
+    expect(firstUpload.status).toBe(201);
+    const originalFileId = String(firstUpload.json.data.sourceId);
+
+    // Mint a replacement upload link, then simulate a DB failure after detachExpenseReceipts runs.
+    const replaceMint = await callUploadTool(app, token, { expenseSourceId, replace: true });
+    expect(replaceMint.isError).toBe(false);
+
+    app.sqlite
+      .prepare(
+        `CREATE TEMP TRIGGER fail_next_expense_attachment
+         BEFORE INSERT ON expense_attachments
+         BEGIN
+           SELECT RAISE(ABORT, 'simulated attachment insert failure');
+         END`,
+      )
+      .run();
+    try {
+      const failedReplace = await uploadToLink(
+        app,
+        replaceMint.data.uploadUrl,
+        multipartBody("replacement.png", PNG_BYTES, "image/png"),
+      );
+      expect(failedReplace.status).toBe(500);
+    } finally {
+      app.sqlite.prepare("DROP TRIGGER IF EXISTS temp.fail_next_expense_attachment").run();
+    }
+
+    // Previous receipt is still linked and downloadable; failed replacement was cleaned up.
+    const expenseRes = await app.request("GET", `/api/expenses/${expenseSourceId}`);
+    expect(expenseRes.status).toBe(200);
+    expect(expenseRes.json.data.expense.has_receipt).toBe(1);
+    expect(expenseRes.json.data.attachments).toHaveLength(1);
+    expect(expenseRes.json.data.attachments[0].file_source_id).toBe(originalFileId);
+    expect(app.storage.objects.size).toBe(1);
+    expect(app.sqlite.prepare("SELECT COUNT(*) AS n FROM files").get()).toEqual({ n: 1 });
+
+    const contentRes = await app.app.request(
+      `https://books.example.com/api/files/${encodeURIComponent(expenseSourceId)}/content`,
+      { headers: { Cookie: app.getCookie() } },
+    );
+    expect(contentRes.status).toBe(200);
+    expect(new Uint8Array(await contentRes.arrayBuffer())).toEqual(PDF_BYTES);
+  });
+
+  it("rejects upload without reading the body when expense is reassigned to an out-of-scope client before upload", async () => {
+    const app = await setupOwner();
+    const { clientA, clientB, restricted } = await setupRestrictedAdmin(app);
+
+    const exp = await createExpense(app, {
       vendor: "Hotel",
       amount: 120,
       date: "2026-04-04",
       clientSourceId: clientA,
     });
-    const mint1 = await callUploadTool(app, restricted.token, { expenseSourceId: exp1 });
-    expect(mint1.isError).toBe(false);
-    const reassign1 = await app.request("PUT", `/api/expenses/${exp1}`, {
+    const mint = await callUploadTool(app, restricted.token, { expenseSourceId: exp });
+    expect(mint.isError).toBe(false);
+    const reassign = await app.request("PUT", `/api/expenses/${exp}`, {
       clientSourceId: clientB,
     });
-    expect(reassign1.status).toBe(200);
+    expect(reassign.status).toBe(200);
 
-    const res1 = await uploadToLink(
-      app,
-      mint1.data.uploadUrl,
-      multipartBody("hotel.pdf", PDF_BYTES, "application/pdf"),
-    );
-    expect(res1.status).toBe(404);
+    const res = await uploadStreamToLink(app, mint.data.uploadUrl, {
+      "Content-Type": "multipart/form-data; boundary=---test",
+    });
+    expect(res.status).toBe(404);
+    expect(res.bodyRead).toBe(false);
     expect(app.storage.objects.size).toBe(0);
+  });
 
-    // 2. Expense reassigned to out-of-scope client mid-flight during storage.put — cleans up blob + row.
-    const exp2 = await createExpense(app, {
+  it("cleans up stored file when expense is reassigned to an out-of-scope client mid-flight", async () => {
+    const app = await setupOwner();
+    const { clientA, clientB, restricted } = await setupRestrictedAdmin(app);
+
+    const exp = await createExpense(app, {
       vendor: "Flight",
       amount: 340,
       date: "2026-04-04",
       clientSourceId: clientA,
     });
-    const mint2 = await callUploadTool(app, restricted.token, { expenseSourceId: exp2 });
-    expect(mint2.isError).toBe(false);
+    const mint = await callUploadTool(app, restricted.token, { expenseSourceId: exp });
+    expect(mint.isError).toBe(false);
     const pause = createStoragePause(app);
     try {
       const uploadPromise = uploadToLink(
         app,
-        mint2.data.uploadUrl,
+        mint.data.uploadUrl,
         multipartBody("flight.pdf", PDF_BYTES, "application/pdf"),
       );
       await pause.putStarted;
-      const reassign2 = await app.request("PUT", `/api/expenses/${exp2}`, {
+      const reassign = await app.request("PUT", `/api/expenses/${exp}`, {
         clientSourceId: clientB,
       });
-      expect(reassign2.status).toBe(200);
+      expect(reassign.status).toBe(200);
       pause.releasePut();
 
-      const res2 = await uploadPromise;
-      expect(res2.status).toBe(404);
+      const res = await uploadPromise;
+      expect(res.status).toBe(404);
       expect(app.storage.objects.size).toBe(0);
       expect(app.sqlite.prepare("SELECT COUNT(*) AS n FROM files").get()).toEqual({ n: 0 });
     } finally {
       pause.restore();
     }
+  });
 
-    // 3. Member loses Expenses permission between mint and upload.
-    const exp3 = await createExpense(app, {
+  it("rejects upload without reading the body when member loses Expenses permission between link creation and upload", async () => {
+    const app = await setupOwner();
+    const { clientA, restricted } = await setupRestrictedAdmin(app);
+
+    const exp = await createExpense(app, {
       vendor: "Lunch",
       amount: 35,
       date: "2026-04-04",
       clientSourceId: clientA,
     });
-    const mint3 = await callUploadTool(app, restricted.token, { expenseSourceId: exp3 });
-    expect(mint3.isError).toBe(false);
+    const mint = await callUploadTool(app, restricted.token, { expenseSourceId: exp });
+    expect(mint.isError).toBe(false);
     const demote = await app.request("PUT", `/api/team-members/${restricted.id}`, {
       role: "manager",
       customPermissions: { modules: { expenses: false } },
     });
     expect(demote.status).toBe(200);
 
-    const res3 = await uploadToLink(
-      app,
-      mint3.data.uploadUrl,
-      multipartBody("lunch.pdf", PDF_BYTES, "application/pdf"),
-    );
-    expect(res3.status).toBe(403);
-    expect(app.storage.objects.size).toBe(0);
-
-    // 4. Member suspended between mint and upload.
-    const restore = await app.request("PUT", `/api/team-members/${restricted.id}`, {
-      role: "admin",
-      customPermissions: null,
+    const res = await uploadStreamToLink(app, mint.data.uploadUrl, {
+      "Content-Type": "multipart/form-data; boundary=---test",
     });
-    expect(restore.status).toBe(200);
-    const exp4 = await createExpense(app, {
+    expect(res.status).toBe(403);
+    expect(res.bodyRead).toBe(false);
+    expect(app.storage.objects.size).toBe(0);
+  });
+
+  it("rejects upload without reading the body when member is suspended between link creation and upload", async () => {
+    const app = await setupOwner();
+    const { clientA, restricted } = await setupRestrictedAdmin(app);
+
+    const exp = await createExpense(app, {
       vendor: "Dinner",
       amount: 75,
       date: "2026-04-04",
       clientSourceId: clientA,
     });
-    const mint4 = await callUploadTool(app, restricted.token, { expenseSourceId: exp4 });
-    expect(mint4.isError).toBe(false);
+    const mint = await callUploadTool(app, restricted.token, { expenseSourceId: exp });
+    expect(mint.isError).toBe(false);
     const suspend = await app.request("PUT", `/api/team-members/${restricted.id}`, {
       status: "Suspended",
     });
     expect(suspend.status).toBe(200);
 
-    const res4 = await uploadToLink(
-      app,
-      mint4.data.uploadUrl,
-      multipartBody("dinner.pdf", PDF_BYTES, "application/pdf"),
-    );
-    expect(res4.status).toBe(403);
-    expect(res4.json.error).toMatch(/suspended/i);
+    const res = await uploadStreamToLink(app, mint.data.uploadUrl, {
+      "Content-Type": "multipart/form-data; boundary=---test",
+    });
+    expect(res.status).toBe(403);
+    expect(res.json.error).toMatch(/suspended/i);
+    expect(res.bodyRead).toBe(false);
     expect(app.storage.objects.size).toBe(0);
   });
 
@@ -845,14 +1053,17 @@ describe("MCP expense receipt upload links", () => {
       expect(res.status).toBe(404);
     }
 
-    const limited = await uploadToLink(
+    const limited = await uploadStreamToLink(
       app,
       "https://books.example.com/api/mcp/uploads/invalid-token-attempt-over-limit-1234",
-      undefined,
-      ipHeaders,
+      {
+        ...ipHeaders,
+        "Content-Type": "multipart/form-data; boundary=---test",
+      },
     );
     expect(limited.status).toBe(429);
     expect(Number(limited.headers.get("retry-after"))).toBeGreaterThanOrEqual(1);
+    expect(limited.bodyRead).toBe(false);
 
     // A legitimate valid token from that IP still succeeds (only failed attempts are blocked).
     const validUpload = await uploadToLink(

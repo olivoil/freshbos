@@ -207,6 +207,28 @@ export async function readUpload(request: Request): Promise<z.infer<typeof Uploa
   });
 }
 
+/**
+ * Reads a `multipart/form-data` file upload (`file` or `receipt`) up to `MAX_UPLOAD_BYTES`.
+ * Rejects non-multipart requests with 415 before reading the body stream.
+ */
+export async function readMultipartUpload(
+  request: Request,
+): Promise<{ filename: string; bytes: Uint8Array<ArrayBuffer> }> {
+  if (!isMultipart(request)) throw new ApiError(415, "Content-Type must be multipart/form-data");
+  const raw = await readBodyBytes(request, UPLOAD_BODY_LIMIT, TOO_LARGE_ERROR);
+  const form = await parseMultipart(request, raw);
+  const uploaded = form.get("file") ?? form.get("receipt");
+  if (!uploaded || typeof uploaded !== "object")
+    throw new ApiError(400, "No file payload provided");
+  if (uploaded.size > MAX_UPLOAD_BYTES) throw new ApiError(413, TOO_LARGE_ERROR);
+  const bytes = new Uint8Array(await uploaded.arrayBuffer());
+  if (bytes.byteLength > MAX_UPLOAD_BYTES) throw new ApiError(413, TOO_LARGE_ERROR);
+  return {
+    filename: (uploaded.name || "upload").slice(0, 500),
+    bytes,
+  };
+}
+
 /** importFrom of a statement import: omitted (the account's start date), or a date, or "" / null for none. */
 function optionalDate(value: unknown): string | null | undefined {
   if (value === undefined) return undefined;

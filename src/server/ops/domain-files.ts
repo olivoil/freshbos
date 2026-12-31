@@ -20,10 +20,13 @@ import {
   API_FAILED_AUTH_IP_PREFIX,
   API_FAILED_AUTH_LIMIT,
   API_FAILED_AUTH_WINDOW_MS,
-  consumeMcpUploadToken,
+  claimMcpUploadToken,
+  clearMcpUploadClaim,
+  consumeMcpUploadClaim,
   createMcpUploadToken,
   durableRateLimit,
 } from "../services/auth-store";
+import type { McpUploadTokenGrant } from "../services/auth-store";
 import {
   cleanRelation,
   deleteFileRecord,
@@ -32,11 +35,13 @@ import {
   isFileEntityType,
   linkFileToEntity,
 } from "../repositories/files";
+import { inTransaction } from "../repositories/resources";
 import { checkApiEndpointPermission } from "../../shared/api-permissions";
 import { assertClientRefsVisible, assertVisible, canSeeClient, scopeOf } from "./record-scope";
 import { canSeeProject, ownsExpense } from "../services/record-scope";
 import { asClientError, PathId, stringOrNull } from "./domain-shared";
 import { deleteDocumentLogoCopy } from "../services/document-logo";
+import { INACTIVE_STATUSES } from "./session";
 import { defineOp, OpError } from "./types";
 import type { OpContext } from "./types";
 
@@ -47,7 +52,6 @@ export const PROJECT_FILE_TYPE_ERROR =
   "Unsupported file type. Upload a PDF, an image, a Word, Excel or PowerPoint file (.docx, .xlsx, .pptx), a CSV or text file, or a ZIP.";
 export const INVALID_UPLOAD_TOKEN_ERROR = "Upload link is invalid or expired";
 const RECEIPT_EXISTS_ERROR = "Expense already has a receipt. Pass replace: true to replace it.";
-const INACTIVE_STATUSES = new Set(["Suspended", "Archived", "Deleted"]);
 
 function hasExpenseAttachment(sqlite: OpContext["sqlite"], expenseSourceId: string): boolean {
   const row = sqlite
@@ -534,14 +538,22 @@ export async function storeUpload(
   });
   if (entitySourceId) {
     try {
-      if (!fileEntityExists(db, entityType, entitySourceId))
-        throw new OpError(404, `${entityType} not found`);
-      options.beforeLink?.();
-      linkFileToEntity(db, { fileSourceId, entityType, entitySourceId, relation });
+      inTransaction(db, () => {
+        if (!fileEntityExists(db, entityType, entitySourceId))
+          throw new OpError(404, `${entityType} not found`);
+        options.beforeLink?.();
+        linkFileToEntity(db, { fileSourceId, entityType, entitySourceId, relation });
+      });
     } catch (err) {
       const { storageKey } = deleteFileRecord(db, fileSourceId);
-      if (storageKey && ctx.storage.delete)
-        await ctx.storage.delete(storageKey).catch(() => undefined);
+      if (storageKey && ctx.storage.delete) {
+        await ctx.storage.delete(storageKey).catch((deleteErr) => {
+          console.warn("Failed to delete orphaned upload object from storage", {
+            fileSourceId,
+            error: deleteErr instanceof Error ? deleteErr.message : String(deleteErr),
+          });
+        });
+      }
       throw err;
     }
   }
@@ -598,23 +610,58 @@ export const createExpenseReceiptUpload = defineOp({
   },
 });
 
-export const UploadExpenseReceiptInput = z.object({
-  token: z.string().min(1).max(300),
-  filename: z.string().max(500),
-  bytes: z.instanceof(Uint8Array),
+function assertCanAttachExpenseReceipt(ctx: OpContext, grant: McpUploadTokenGrant): OpContext {
+  const member = getTeamMemberByUserId(ctx.db, grant.userSourceId);
+  if (!member || INACTIVE_STATUSES.has(member.status)) {
+    throw new OpError(
+      403,
+      member ? `This account is ${member.status.toLowerCase()}.` : "Access denied",
+    );
+  }
+  const perm = checkApiEndpointPermission(
+    "POST",
+    `/api/expenses/${encodeURIComponent(grant.expenseSourceId)}`,
+    member.permissions,
+  );
+  if (!perm.allowed) throw new OpError(403, perm.reason || "Access denied for your role");
+  const memberCtx: OpContext = {
+    ...ctx,
+    session: {
+      userSourceId: member.userSourceId,
+      member,
+      token: "",
+    },
+  };
+  if (
+    !linksAllowed(
+      memberCtx,
+      [{ entityType: "expense", entitySourceId: grant.expenseSourceId }],
+      "write",
+    ) ||
+    !activeExpenseExists(ctx.sqlite, grant.expenseSourceId)
+  ) {
+    throw new OpError(404, "expense not found");
+  }
+  if (!grant.replace && hasExpenseAttachment(ctx.sqlite, grant.expenseSourceId))
+    throw new OpError(409, RECEIPT_EXISTS_ERROR);
+  return memberCtx;
+}
+
+export const ClaimExpenseReceiptUploadInput = z.object({
+  token: z.string(),
 });
 
 /**
- * POST /api/mcp/uploads/:token (and /api/mcp/:businessId/uploads/:token): authenticates strictly by
- * the single-use upload token, re-verifies the member's access and expense state both before
- * storage and right before linking, and attaches the uploaded file as the expense's receipt.
+ * Authenticates and atomically claims a single-use MCP receipt upload token before the route
+ * reads or buffers the HTTP request body. Invalid, expired, or reused tokens count toward the
+ * shared per-IP failed-auth rate limit and answer 404 (or 429) with no detail leaked.
  */
-export const uploadExpenseReceipt = defineOp({
+export const claimExpenseReceiptUpload = defineOp({
   access: "public",
-  input: UploadExpenseReceiptInput,
-  run: async (ctx, input) => {
-    const grant = consumeMcpUploadToken(ctx.sqlite, input.token);
-    if (!grant) {
+  input: ClaimExpenseReceiptUploadInput,
+  run: (ctx, input) => {
+    const claimed = claimMcpUploadToken(ctx.sqlite, input.token);
+    if (!claimed) {
       const limit = durableRateLimit(
         ctx.sqlite,
         `${API_FAILED_AUTH_IP_PREFIX}${rateLimitIp(ctx.request.clientIp)}`,
@@ -631,45 +678,35 @@ export const uploadExpenseReceipt = defineOp({
       }
       throw new OpError(404, INVALID_UPLOAD_TOKEN_ERROR);
     }
+    try {
+      assertCanAttachExpenseReceipt(ctx, claimed.grant);
+    } catch (err) {
+      clearMcpUploadClaim(ctx.sqlite, claimed.claimToken);
+      throw err;
+    }
+    return { claimToken: claimed.claimToken };
+  },
+});
 
-    const assertCanAttach = (): OpContext => {
-      const member = getTeamMemberByUserId(ctx.db, grant.userSourceId);
-      if (!member || INACTIVE_STATUSES.has(member.status)) {
-        throw new OpError(
-          403,
-          member ? `This account is ${member.status.toLowerCase()}.` : "Access denied",
-        );
-      }
-      const perm = checkApiEndpointPermission(
-        "POST",
-        `/api/expenses/${encodeURIComponent(grant.expenseSourceId)}`,
-        member.permissions,
-      );
-      if (!perm.allowed) throw new OpError(403, perm.reason || "Access denied for your role");
-      const memberCtx: OpContext = {
-        ...ctx,
-        session: {
-          userSourceId: member.userSourceId,
-          member,
-          token: "",
-        },
-      };
-      if (
-        !linksAllowed(
-          memberCtx,
-          [{ entityType: "expense", entitySourceId: grant.expenseSourceId }],
-          "write",
-        ) ||
-        !activeExpenseExists(ctx.sqlite, grant.expenseSourceId)
-      ) {
-        throw new OpError(404, "expense not found");
-      }
-      if (!grant.replace && hasExpenseAttachment(ctx.sqlite, grant.expenseSourceId))
-        throw new OpError(409, RECEIPT_EXISTS_ERROR);
-      return memberCtx;
-    };
+export const UploadExpenseReceiptInput = z.object({
+  claimToken: z.string().min(1).max(300),
+  filename: z.string().max(500),
+  bytes: z.instanceof(Uint8Array),
+});
 
-    const memberCtx = assertCanAttach();
+/**
+ * Completes a claimed MCP receipt upload (`POST /api/mcp[/<businessId>]/uploads/:token`): consumes
+ * the one-time claim token, re-verifies member access and expense state both before storage and
+ * transactionally right before linking, and attaches the uploaded file as the expense's receipt.
+ */
+export const uploadExpenseReceipt = defineOp({
+  access: "public",
+  input: UploadExpenseReceiptInput,
+  run: async (ctx, input) => {
+    const grant = consumeMcpUploadClaim(ctx.sqlite, input.claimToken);
+    if (!grant) throw new OpError(404, INVALID_UPLOAD_TOKEN_ERROR);
+
+    const memberCtx = assertCanAttachExpenseReceipt(ctx, grant);
     const file = await storeUpload(
       memberCtx,
       {
@@ -682,7 +719,7 @@ export const uploadExpenseReceipt = defineOp({
       {},
       {
         beforeLink: () => {
-          assertCanAttach();
+          assertCanAttachExpenseReceipt(ctx, grant);
         },
       },
     );
