@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import * as schema from "../../db/schema";
 import { createTypedResource } from "../repositories/resources";
 import { runReport } from "../repositories/reports";
+import { enableBooksCache } from "../repositories/request-cache";
 import {
   completeReconciliation,
   findMatchCandidates,
@@ -781,6 +782,27 @@ describe("refunding a Stripe payment", () => {
     // A notification for the owner.
     const events = s.t.db.select().from(schema.appEvents).all();
     expect(events.filter((e) => e.type === "payments.refunded")).toHaveLength(1);
+  });
+
+  it("refreshes kept report totals when the Refund window first records a dashboard refund", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    enableBooksCache(s.t.db);
+    const asOf = "/api/reports/balance-sheet?asOf=2099-12-31";
+    const receivables = async () =>
+      (await s.t.request("GET", asOf)).json.rows.find((r: { label: string }) =>
+        /^Accounts Receivable/.test(r.label),
+      )?.cells[0] ?? 0;
+    // Paid in full: nothing receivable, and the Balance Sheet is now kept between requests.
+    expect(await receivables()).toBe(0);
+    // Refunded in Stripe's dashboard; no webhook arrives, so opening the Refund window records it.
+    stripe.dashboardRefund(4000);
+    const info = await s.t.request("GET", s.refundPath);
+    expect(info.json.data).toMatchObject({ refunded: "40.00", refundable: "60.00" });
+    expect(await receivables()).toBe(40);
+    // Opening it again changes nothing and keeps the same totals.
+    await s.t.request("GET", s.refundPath);
+    expect(await receivables()).toBe(40);
   });
 
   it("counts a pending refund only once it succeeds, and never a failed one", async () => {
