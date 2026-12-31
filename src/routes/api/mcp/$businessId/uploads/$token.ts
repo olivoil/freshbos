@@ -1,9 +1,9 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { isBusinessId } from "../../../../../server/business-id";
 import { isBusinessMcpEndpoint } from "../../../../../server/business-routing";
+import { handleMcpReceiptUpload } from "../../../../../server/mcp/upload-http";
 import { INVALID_UPLOAD_TOKEN_ERROR } from "../../../../../server/ops/domain-files";
-import { readMultipartUpload } from "../../../../../server/ops/domain-http";
-import { apiHandlers, callDb, callOp, opResponse } from "../../../../../server/rpc";
+import { apiHandlers } from "../../../../../server/rpc";
 
 /**
  * POST /api/mcp/:businessId/uploads/:token: single-use receipt upload link minted by the MCP tool
@@ -20,24 +20,7 @@ export const Route = createFileRoute("/api/mcp/$businessId/uploads/$token")({
             headers: { "Content-Type": "application/json; charset=utf-8" },
           });
         }
-        const claimed = await callOp(request, "mcp.claimExpenseReceiptUpload", {
-          token: params.token,
-        });
-        if (!claimed.ok) return opResponse(claimed);
-        let upload: Awaited<ReturnType<typeof readMultipartUpload>>;
-        try {
-          upload = await readMultipartUpload(request);
-        } catch (err) {
-          await callOp(request, "mcp.releaseExpenseReceiptUpload", {
-            claimToken: claimed.data.claimToken,
-          }).catch(() => undefined);
-          throw err;
-        }
-        return callDb(request, "mcp.uploadExpenseReceipt", {
-          claimToken: claimed.data.claimToken,
-          filename: upload.filename,
-          bytes: upload.bytes,
-        });
+        return handleMcpReceiptUpload(request, params.token);
       },
     }),
   },
