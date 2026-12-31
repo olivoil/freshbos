@@ -134,6 +134,7 @@ describe("domain HTTP helpers", () => {
   it("decodes standard and URL-safe base64", () => {
     expect(Array.from(decodeBase64("+/8="))).toEqual([251, 255]);
     expect(Array.from(decodeBase64("-_8"))).toEqual([251, 255]);
+    expect(Array.from(decodeBase64("AA="))).toEqual([0]);
     expect(decodeBase64("%%%").byteLength).toBe(0);
   });
 });

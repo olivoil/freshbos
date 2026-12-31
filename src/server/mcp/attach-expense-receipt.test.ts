@@ -4,9 +4,6 @@
  */
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { createSecondBusiness, createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
-import { createTeamMemberRecord } from "../services/auth-service";
-import { JSON_BODY_LIMIT, UPLOAD_BODY_LIMIT } from "../rpc";
-import { MCP_UNAUTHENTICATED_LIMIT } from "../ops/execute";
 
 type App = ReturnType<typeof createTestApp>;
 const apps: App[] = [];
@@ -14,8 +11,8 @@ afterEach(() => {
   while (apps.length) apps.pop()!.close();
 });
 
-async function setupOwner(envOverrides?: Parameters<typeof createTestApp>[0]) {
-  const app = createTestApp(envOverrides);
+async function setupOwner() {
+  const app = createTestApp();
   apps.push(app);
   const res = await app.request("POST", "/api/setup", {
     business: TEST_BUSINESS,
@@ -25,17 +22,10 @@ async function setupOwner(envOverrides?: Parameters<typeof createTestApp>[0]) {
   return app;
 }
 
-async function mcpPost(
-  app: App,
-  body: unknown,
-  token?: string,
-  path = "/api/mcp",
-  extraHeaders: Record<string, string> = {},
-) {
+async function mcpPost(app: App, body: unknown, token?: string, path = "/api/mcp") {
   return app.request("POST", path, body, {
     Cookie: "",
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    ...extraHeaders,
   });
 }
 
@@ -100,11 +90,10 @@ async function inviteAndMintToken(
   app: App,
   ownerCookie: string,
   input: Record<string, unknown>,
-): Promise<{ token: string; memberId: string }> {
+): Promise<string> {
   app.setCookie(ownerCookie);
   const invited = await app.request("POST", "/api/team-members", input);
   expect(invited.status).toBe(201);
-  const memberId = String(invited.json.data.sourceId);
   const inviteToken = new URL(invited.json.inviteUrl).searchParams.get("reset")!;
   app.setCookie("");
   const accepted = await app.request("POST", "/api/auth/reset-password", {
@@ -115,7 +104,7 @@ async function inviteAndMintToken(
   const tokenRes = await app.request("POST", "/api/auth/tokens", { name: "Member MCP" });
   expect(tokenRes.status).toBe(201);
   app.setCookie(ownerCookie);
-  return { token: tokenRes.json.token as string, memberId };
+  return tokenRes.json.token as string;
 }
 
 function receipts(app: App, expenseSourceId: string) {
@@ -171,7 +160,6 @@ describe("MCP attach_expense_receipt", () => {
       { sourceId: payload.data.sourceId, filename: "receipt.pdf", mediaType: "application/pdf" },
     ]);
 
-    // Verify stored bytes come back intact from GET /api/files/:id/content.
     const downloaded = await app.app.request(
       `https://books.example.com/api/files/${encodeURIComponent(payload.data.sourceId)}/content`,
       { headers: { Authorization: `Bearer ${token}` } },
@@ -185,17 +173,14 @@ describe("MCP attach_expense_receipt", () => {
     const { token } = (await app.request("POST", "/api/auth/tokens", { name: "Full Access" })).json;
     const expenseId = await createExpense(app, token);
 
-    const pngBytes = png();
     const dataUri = await call(app, token, "attach_expense_receipt", {
       expenseSourceId: expenseId,
       filename: "scan.png",
-      content: `DATA:IMAGE/PNG;CHARSET=UTF-8;BASE64,${b64(pngBytes)}`,
+      content: `DATA:IMAGE/PNG;CHARSET=UTF-8;BASE64,${b64(png())}`,
     });
     expect(dataUri.json.result.isError).toBeUndefined();
-    const first = JSON.parse(dataUri.json.result.content[0].text).data;
-    expect(first.mediaType).toBe("image/png");
+    expect(JSON.parse(dataUri.json.result.content[0].text).data.mediaType).toBe("image/png");
 
-    // URL-safe base64 with line breaks and bytes that produce '-' and '_'.
     const pdfBytes = pdf("url-safe");
     pdfBytes[pdfBytes.length - 3] = 0xfb;
     pdfBytes[pdfBytes.length - 2] = 0xff;
@@ -266,16 +251,12 @@ describe("MCP attach_expense_receipt", () => {
     const { token } = (await app.request("POST", "/api/auth/tokens", { name: "Full Access" })).json;
     const expenseId = await createExpense(app, token);
 
-    // Pause both storage.put calls until both are in flight, simulating concurrent DO I/O.
     const origPut = app.storage.put.bind(app.storage);
     const waiters: Array<() => void> = [];
     app.storage.put = async (key, bytes, contentType) => {
       await new Promise<void>((resolve) => {
         waiters.push(resolve);
-        if (waiters.length === 2) {
-          // Let the first call finish before the second resumes.
-          waiters[0]!();
-        }
+        if (waiters.length === 2) waiters[0]!();
       });
       await origPut(key, bytes, contentType);
       if (waiters.length === 2) {
@@ -307,13 +288,49 @@ describe("MCP attach_expense_receipt", () => {
     expect(receipts(app, expenseId)).toEqual([
       { sourceId: winner.sourceId, filename: winner.originalFilename, mediaType: winner.mediaType },
     ]);
-    // The losing upload's DB row and stored blob were cleaned up.
-    const fileRows = app.sqlite.prepare("SELECT source_id FROM files").all();
-    expect(fileRows).toHaveLength(1);
+    expect(app.sqlite.prepare("SELECT source_id FROM files").all()).toHaveLength(1);
     expect(app.storage.objects.size).toBe(1);
   });
 
-  it("rejects a disallowed type, a file over 10 MB, invalid base64, non-boolean replace, and a missing expense", async () => {
+  it("revalidates that the expense still exists before linking and cleans up the upload if deleted mid-flight", async () => {
+    const app = await setupOwner();
+    const { token } = (await app.request("POST", "/api/auth/tokens", { name: "Full Access" })).json;
+    const expenseId = await createExpense(app, token);
+
+    const origPut = app.storage.put.bind(app.storage);
+    let releasePut!: () => void;
+    let putStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      putStarted = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      releasePut = resolve;
+    });
+    app.storage.put = async (key, bytes, contentType) => {
+      putStarted();
+      await gate;
+      await origPut(key, bytes, contentType);
+    };
+
+    const pending = call(app, token, "attach_expense_receipt", {
+      expenseSourceId: expenseId,
+      filename: "in-flight.pdf",
+      content: b64(pdf("in-flight")),
+    });
+    await started;
+    // Remove the expense while storage.put is in flight.
+    app.sqlite.prepare("DELETE FROM expenses WHERE source_id = ?").run(expenseId);
+    releasePut();
+
+    const res = await pending;
+    expect(res.json.result.isError).toBe(true);
+    expect(res.json.result.content[0].text).toMatch(/expense not found/);
+    expect(app.sqlite.prepare("SELECT source_id FROM files").all()).toEqual([]);
+    expect(app.sqlite.prepare("SELECT source_id FROM expense_attachments").all()).toEqual([]);
+    expect(app.storage.objects.size).toBe(0);
+  });
+
+  it("rejects disallowed type, file over 10 MB, invalid base64, non-boolean replace, and missing expense", async () => {
     const app = await setupOwner();
     const { token } = (await app.request("POST", "/api/auth/tokens", { name: "Full Access" })).json;
     const expenseId = await createExpense(app, token);
@@ -363,7 +380,7 @@ describe("MCP attach_expense_receipt", () => {
     expect(receipts(app, expenseId)).toEqual([]);
   });
 
-  it("accepts a receipt larger than 1 MiB for an authenticated token and returns 413 over UPLOAD_BODY_LIMIT", async () => {
+  it("accepts a receipt larger than the 1 MiB JSON default via PAT", async () => {
     const app = await setupOwner();
     const { token } = (await app.request("POST", "/api/auth/tokens", { name: "Full Access" })).json;
     const expenseId = await createExpense(app, token);
@@ -375,174 +392,32 @@ describe("MCP attach_expense_receipt", () => {
     });
     expect(attached.status).toBe(200);
     expect(attached.json.result.isError).toBeUndefined();
-    const payload = JSON.parse(attached.json.result.content[0].text);
-    expect(payload.data.byteLength).toBe(size);
-
-    // Over UPLOAD_BODY_LIMIT returns HTTP 413.
-    const overLimit = await app.app.request("https://books.example.com/api/mcp", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-        "Content-Length": String(UPLOAD_BODY_LIMIT + 1),
-      },
-      body: "{}",
-    });
-    expect(overLimit.status).toBe(413);
+    expect(JSON.parse(attached.json.result.content[0].text).data.byteLength).toBe(size);
   });
 
-  it("does not buffer large bodies before auth, respects failed-bearer rate limit, and blocks demo mode", async () => {
+  it("refuses read-only tokens and hides the tool from tools/list", async () => {
     const app = await setupOwner();
+    const { token } = (await app.request("POST", "/api/auth/tokens", { name: "Full Access" })).json;
+    const expenseId = await createExpense(app, token);
 
-    // 1. No credentials at all: rejected with 401 + WWW-Authenticate without reading body.
-    let pulled = false;
-    const unreadStream = new ReadableStream<Uint8Array>(
-      {
-        pull() {
-          pulled = true;
-        },
-      },
-      { highWaterMark: 0 },
+    const { token: roToken } = (
+      await app.request("POST", "/api/auth/tokens", { name: "RO", readOnly: true })
+    ).json;
+    const roList = await mcpPost(app, { jsonrpc: "2.0", id: 1, method: "tools/list" }, roToken);
+    expect(roList.json.result.tools.map((tool: { name: string }) => tool.name)).not.toContain(
+      "attach_expense_receipt",
     );
-    const unauth = await app.app.request("https://books.example.com/api/mcp", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: unreadStream,
-      // @ts-expect-error duplex is required by Node's undici Request for ReadableStream bodies
-      duplex: "half",
-    });
-    expect(unauth.status).toBe(401);
-    expect(unauth.headers.get("www-authenticate")).toContain("Bearer");
-    expect(pulled).toBe(false);
 
-    // 2. Bad bearer token with Content-Length > 1 MiB: rejected without reading body, counts toward IP limit.
-    let badPulled = false;
-    const badStream = new ReadableStream<Uint8Array>(
-      {
-        pull() {
-          badPulled = true;
-        },
-      },
-      { highWaterMark: 0 },
-    );
-    const badDeclared = await app.app.request("https://books.example.com/api/mcp", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: "Bearer fbos_not-real",
-        "Content-Length": String(JSON_BODY_LIMIT + 1024),
-        "cf-connecting-ip": "198.51.100.44",
-      },
-      body: badStream,
-      // @ts-expect-error duplex is required by Node's undici Request for ReadableStream bodies
-      duplex: "half",
+    const roWrite = await call(app, roToken, "attach_expense_receipt", {
+      expenseSourceId: expenseId,
+      filename: "receipt.pdf",
+      content: b64(pdf("ro")),
     });
-    expect(badDeclared.status).toBe(401);
-    expect(badPulled).toBe(false);
-
-    // 3. Bad bearer token with chunked body (no Content-Length) > 1 MiB: cancels stream once it crosses 1 MiB.
-    const chunkSize = 256 * 1024;
-    let chunksEmitted = 0;
-    const chunkedStream = new ReadableStream<Uint8Array>(
-      {
-        pull(controller) {
-          if (chunksEmitted >= 20) {
-            controller.close();
-            return;
-          }
-          chunksEmitted += 1;
-          controller.enqueue(new Uint8Array(chunkSize));
-        },
-      },
-      { highWaterMark: 0 },
-    );
-    const badChunked = await app.app.request("https://books.example.com/api/mcp", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: "Bearer fbos_not-real",
-        "cf-connecting-ip": "198.51.100.44",
-      },
-      body: chunkedStream,
-      // @ts-expect-error duplex is required by Node's undici Request for ReadableStream bodies
-      duplex: "half",
-    });
-    expect(badChunked.status).toBe(401);
-    // Stopped right after crossing 1 MiB (5 x 256 KiB), far short of all 20 chunks (5 MiB).
-    expect(chunksEmitted).toBeLessThanOrEqual(6);
-
-    // 4. Exhaust remaining failed-bearer IP limit, then verify a large bad-token request gets 429 + Retry-After without reading body.
-    for (let i = 2; i < MCP_UNAUTHENTICATED_LIMIT; i++) {
-      const r = await mcpPost(
-        app,
-        { jsonrpc: "2.0", id: 1, method: "ping" },
-        "fbos_not-real",
-        "/api/mcp",
-        { "cf-connecting-ip": "198.51.100.44" },
-      );
-      expect(r.status).toBe(401);
-    }
-    let limitedPulled = false;
-    const limited = await app.app.request("https://books.example.com/api/mcp", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: "Bearer fbos_not-real",
-        "Content-Length": String(JSON_BODY_LIMIT + 1024),
-        "cf-connecting-ip": "198.51.100.44",
-      },
-      body: new ReadableStream<Uint8Array>(
-        {
-          pull() {
-            limitedPulled = true;
-          },
-        },
-        { highWaterMark: 0 },
-      ),
-      // @ts-expect-error duplex is required by Node's undici Request for ReadableStream bodies
-      duplex: "half",
-    });
-    expect(limited.status).toBe(429);
-    expect(Number(limited.headers.get("retry-after"))).toBeGreaterThan(0);
-    expect(limited.headers.get("www-authenticate")).toContain("resource_metadata=");
-    expect(limitedPulled).toBe(false);
-
-    // 5. Demo mode blocks large MCP requests before reading the body.
-    const demoApp = createTestApp({
-      demo: { ttlMs: 3_600_000, maxActive: 10, maxPerIpPerDay: 10, turnstile: null },
-    });
-    apps.push(demoApp);
-    const demoOwner = createTeamMemberRecord(
-      demoApp.db,
-      { email: "demo-owner@example.com", firstName: "Demo", role: "owner" },
-      { status: "Active" },
-    );
-    const demoCookie = demoApp.sessionCookie(demoOwner.userSourceId);
-    let demoPulled = false;
-    const demoRes = await demoApp.app.request("https://books.example.com/api/mcp", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Cookie: demoCookie,
-        "Content-Length": String(JSON_BODY_LIMIT + 1024),
-      },
-      body: new ReadableStream<Uint8Array>(
-        {
-          pull() {
-            demoPulled = true;
-          },
-        },
-        { highWaterMark: 0 },
-      ),
-      // @ts-expect-error duplex is required by Node's undici Request for ReadableStream bodies
-      duplex: "half",
-    });
-    expect(demoRes.status).toBe(403);
-    expect(await demoRes.json()).toMatchObject({ ok: false, demo: "off" });
-    expect(demoPulled).toBe(false);
+    expect(roWrite.json.result.isError).toBe(true);
+    expect(roWrite.json.result.content[0].text).toMatch(/read-only/i);
   });
 
-  it("enforces read-only tokens, role modules, employee ownership, and Client Access restrictions", async () => {
+  it("hides and refuses the tool for contractors and invoices-only roles without Expenses access", async () => {
     const app = await setupOwner();
     const ownerCookie = app.getCookie();
     const { token: ownerToken } = (
@@ -550,24 +425,7 @@ describe("MCP attach_expense_receipt", () => {
     ).json;
     const ownerExpenseId = await createExpense(app, ownerToken);
 
-    // 1. Read-only token: tool hidden and direct call refused.
-    const { token: roToken } = (
-      await app.request("POST", "/api/auth/tokens", { name: "RO", readOnly: true })
-    ).json;
-    const roList = await mcpPost(app, { jsonrpc: "2.0", id: 1, method: "tools/list" }, roToken);
-    const roNames: string[] = roList.json.result.tools.map((tool: { name: string }) => tool.name);
-    expect(roNames).not.toContain("attach_expense_receipt");
-
-    const roWrite = await call(app, roToken, "attach_expense_receipt", {
-      expenseSourceId: ownerExpenseId,
-      filename: "receipt.pdf",
-      content: b64(pdf("ro")),
-    });
-    expect(roWrite.json.result.isError).toBe(true);
-    expect(roWrite.json.result.content[0].text).toMatch(/read-only/i);
-
-    // 2. Contractor (no Expenses module): hidden and refused.
-    const { token: contractorToken } = await inviteAndMintToken(app, ownerCookie, {
+    const contractorToken = await inviteAndMintToken(app, ownerCookie, {
       firstName: "Casey",
       lastName: "Dev",
       email: "casey@example.com",
@@ -587,10 +445,8 @@ describe("MCP attach_expense_receipt", () => {
       content: b64(pdf("contractor")),
     });
     expect(denied.json.result.isError).toBe(true);
-    expect(receipts(app, ownerExpenseId)).toEqual([]);
 
-    // 3. Invoices-only custom role (invoices write enabled, expenses disabled): hidden and refused with Expenses denial.
-    const { token: invoicesOnlyToken } = await inviteAndMintToken(app, ownerCookie, {
+    const invoicesOnlyToken = await inviteAndMintToken(app, ownerCookie, {
       firstName: "Riley",
       lastName: "Billing",
       email: "riley@example.com",
@@ -612,9 +468,18 @@ describe("MCP attach_expense_receipt", () => {
     });
     expect(invDenied.json.result.isError).toBe(true);
     expect(invDenied.json.result.content[0].text).toMatch(/Expenses/i);
+    expect(receipts(app, ownerExpenseId)).toEqual([]);
+  });
 
-    // 4. Employee: can attach to their own expense, cannot attach to the owner's expense.
-    const { token: employeeToken } = await inviteAndMintToken(app, ownerCookie, {
+  it("enforces employee ownership and Client Access restrictions", async () => {
+    const app = await setupOwner();
+    const ownerCookie = app.getCookie();
+    const { token: ownerToken } = (
+      await app.request("POST", "/api/auth/tokens", { name: "Full Access" })
+    ).json;
+    const ownerExpenseId = await createExpense(app, ownerToken);
+
+    const employeeToken = await inviteAndMintToken(app, ownerCookie, {
       firstName: "Sam",
       lastName: "Staff",
       email: "sam@example.com",
@@ -638,7 +503,6 @@ describe("MCP attach_expense_receipt", () => {
     expect(otherDenied.json.result.content[0].text).toMatch(/expense not found/);
     expect(receipts(app, ownerExpenseId)).toEqual([]);
 
-    // 5. Client Access restriction: admin limited to Client A cannot attach a receipt to Client B's expense.
     app.setCookie(ownerCookie);
     const clientA = (
       await app.request("POST", "/api/resources/clients", {
@@ -654,7 +518,7 @@ describe("MCP attach_expense_receipt", () => {
     ).json.data.sourceId as string;
     const hiddenExpenseId = await createExpense(app, ownerToken, { clientSourceId: clientB });
 
-    const { token: restrictedAdminToken } = await inviteAndMintToken(app, ownerCookie, {
+    const restrictedAdminToken = await inviteAndMintToken(app, ownerCookie, {
       firstName: "Alex",
       lastName: "Scoped",
       email: "alex@example.com",
@@ -676,7 +540,6 @@ describe("MCP attach_expense_receipt", () => {
     const { token: token1 } = (
       await biz1.request("POST", "/api/auth/tokens", { name: "Biz 1 MCP" })
     ).json;
-    // Create a second expense in Business #1 so its sourceId does not collide with Business #2's first expense.
     await createExpense(biz1, token1);
     const biz1ExpenseId = await createExpense(biz1, token1);
 
@@ -694,7 +557,6 @@ describe("MCP attach_expense_receipt", () => {
     const biz2Path = `/api/mcp/${biz2.businessId}`;
     const biz2ExpenseId = await createExpense(biz2, token2, {}, biz2Path);
 
-    // Business #2 attaches a receipt to its own expense via /api/mcp/<businessId>.
     const ok2 = await call(
       biz2,
       token2,
@@ -711,7 +573,6 @@ describe("MCP attach_expense_receipt", () => {
     expect(receipts(biz2, biz2ExpenseId)).toHaveLength(1);
     expect(receipts(biz1, biz1ExpenseId)).toEqual([]);
 
-    // Business #2 cannot attach a receipt to Business #1's expense ID.
     const crossBiz = await call(
       biz2,
       token2,

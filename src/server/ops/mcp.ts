@@ -4,7 +4,7 @@
 import { z } from "zod";
 import { handleMcpPayload, MCP_MAX_BATCH } from "../mcp/server";
 import type { McpHandleResult } from "../mcp/server";
-import { durableRateLimit } from "../services/auth-store";
+import { durableRateLimit, durableRateLimitReached } from "../services/auth-store";
 import { defineOp, OpError } from "./types";
 
 export const McpHandleInput = z.object({
@@ -25,9 +25,30 @@ function messageCount(payload: unknown): number {
   return payload.length > MCP_MAX_BATCH ? 1 : Math.max(1, payload.length);
 }
 
+function throwMcpRateLimited(retryAfterMs: number): never {
+  const retryAfterSeconds = Math.max(1, Math.ceil(retryAfterMs / 1000));
+  throw new OpError(
+    429,
+    `Too many MCP requests: at most ${MCP_RATE_LIMIT} messages a minute. Try again in ${retryAfterSeconds} seconds.`,
+    { retryAfterSeconds },
+  );
+}
+
+/**
+ * Preflight auth and rate-limit check before reading an MCP body past 1 MiB.
+ * Non-consuming: `mcp.handle` still charges `messageCount(payload)`.
+ */
 export const authorize = defineOp({
   access: "session",
-  run: () => ({ ok: true as const }),
+  run: (ctx) => {
+    const limit = durableRateLimitReached(
+      ctx.sqlite,
+      `mcp:${ctx.session!.userSourceId}`,
+      MCP_RATE_LIMIT,
+    );
+    if (!limit.allowed) throwMcpRateLimited(limit.retryAfterMs);
+    return { ok: true as const };
+  },
 });
 
 export const handle = defineOp({
@@ -41,14 +62,7 @@ export const handle = defineOp({
       MCP_RATE_WINDOW_MS,
       messageCount(payload),
     );
-    if (!limit.allowed) {
-      const retryAfterSeconds = Math.max(1, Math.ceil(limit.retryAfterMs / 1000));
-      throw new OpError(
-        429,
-        `Too many MCP requests: at most ${MCP_RATE_LIMIT} messages a minute. Try again in ${retryAfterSeconds} seconds.`,
-        { retryAfterSeconds },
-      );
-    }
+    if (!limit.allowed) throwMcpRateLimited(limit.retryAfterMs);
     return handleMcpPayload(ctx, payload);
   },
 });

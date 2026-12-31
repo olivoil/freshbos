@@ -13,14 +13,26 @@ export class BodyTooLargeError extends Error {
   }
 }
 
+/** Optional check run at most once before reading past `threshold` bytes. */
+export type ReadLimitGate = {
+  threshold: number;
+  beforeExceed: () => Promise<void>;
+};
+
 /** The raw body bytes, refusing more than `maxBytes`. */
 export async function readLimitedBytes(
   request: Pick<Request, "headers" | "body">,
   maxBytes: number,
   tooLarge?: string,
+  gate?: ReadLimitGate,
 ): Promise<Uint8Array<ArrayBuffer>> {
-  if (Number(request.headers.get("content-length") ?? "0") > maxBytes)
-    throw new BodyTooLargeError(tooLarge);
+  const declared = Number(request.headers.get("content-length") ?? "0");
+  if (declared > maxBytes) throw new BodyTooLargeError(tooLarge);
+  let gatePassed = !gate;
+  if (gate && declared > gate.threshold) {
+    await gate.beforeExceed();
+    gatePassed = true;
+  }
   if (!request.body) return new Uint8Array();
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -32,6 +44,15 @@ export async function readLimitedBytes(
     if (total > maxBytes) {
       await reader.cancel().catch(() => undefined);
       throw new BodyTooLargeError(tooLarge);
+    }
+    if (gate && !gatePassed && total > gate.threshold) {
+      try {
+        await gate.beforeExceed();
+      } catch (err) {
+        await reader.cancel().catch(() => undefined);
+        throw err;
+      }
+      gatePassed = true;
     }
     chunks.push(value);
   }

@@ -571,15 +571,22 @@ export async function storeUpload(
     },
   });
   if (entitySourceId) {
+    const cleanupUploadedFile = async () => {
+      const { storageKey } = deleteFileRecord(db, fileSourceId);
+      if (storageKey && ctx.storage.delete)
+        await ctx.storage.delete(storageKey).catch(() => undefined);
+    };
+    if (!fileEntityExists(db, entityType, entitySourceId)) {
+      await cleanupUploadedFile();
+      throw new OpError(404, `${entityType} not found`);
+    }
     if (
       entityType === "expense" &&
       relation === "receipt" &&
       options.replaceExpenseReceipt === false &&
       hasExpenseAttachment(ctx.sqlite, entitySourceId)
     ) {
-      const { storageKey } = deleteFileRecord(db, fileSourceId);
-      if (storageKey && ctx.storage.delete)
-        await ctx.storage.delete(storageKey).catch(() => undefined);
+      await cleanupUploadedFile();
       throw new OpError(409, RECEIPT_EXISTS_ERROR);
     }
     linkFileToEntity(db, { fileSourceId, entityType, entitySourceId, relation });
