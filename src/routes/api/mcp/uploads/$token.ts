@@ -14,7 +14,15 @@ export const Route = createFileRoute("/api/mcp/uploads/$token")({
           token: params.token,
         });
         if (!claimed.ok) return opResponse(claimed);
-        const upload = await readMultipartUpload(request);
+        let upload: Awaited<ReturnType<typeof readMultipartUpload>>;
+        try {
+          upload = await readMultipartUpload(request);
+        } catch (err) {
+          await callOp(request, "mcp.releaseExpenseReceiptUpload", {
+            claimToken: claimed.data.claimToken,
+          }).catch(() => undefined);
+          throw err;
+        }
         return callDb(request, "mcp.uploadExpenseReceipt", {
           claimToken: claimed.data.claimToken,
           filename: upload.filename,

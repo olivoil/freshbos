@@ -6,7 +6,12 @@ import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { MAX_UPLOAD_BYTES } from "../file-storage";
 import { INVALID_UPLOAD_TOKEN_ERROR } from "../ops/domain-files";
-import { API_FAILED_AUTH_LIMIT, MCP_UPLOAD_TOKEN_TTL_MS } from "../services/auth-store";
+import {
+  API_FAILED_AUTH_LIMIT,
+  MCP_UPLOAD_CLAIM_TTL_MS,
+  MCP_UPLOAD_TOKEN_TTL_MS,
+  purgeExpiredAuthRows,
+} from "../services/auth-store";
 import { createSecondBusiness, createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
 import { scrubUrl } from "../../shared/error-scrub";
 
@@ -191,6 +196,43 @@ async function setupRestrictedAdmin(app: TestApp) {
     clientAccess: { mode: "specific", clientIds: [clientA] },
   });
   return { clientA, clientB, restricted };
+}
+
+async function uploadMultipartStreamWithHook(
+  app: TestApp,
+  uploadUrl: string,
+  filename: string,
+  bytes: Uint8Array,
+  mediaType: string,
+  onBetweenClaimAndBody: () => void,
+) {
+  const form = multipartBody(filename, bytes, mediaType);
+  const encoded = new Response(form);
+  const contentType = encoded.headers.get("content-type")!;
+  const raw = new Uint8Array(await encoded.arrayBuffer());
+  let hooked = false;
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        if (!hooked) {
+          hooked = true;
+          onBetweenClaimAndBody();
+        }
+        controller.enqueue(raw);
+        controller.close();
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  const res = await app.app.request(uploadUrl, {
+    method: "POST",
+    headers: { "Content-Type": contentType },
+    body: stream,
+    // @ts-expect-error Node/undici requires duplex for ReadableStream request bodies.
+    duplex: "half",
+  });
+  const json = (await res.json().catch(() => ({}))) as any;
+  return { status: res.status, json, headers: res.headers };
 }
 
 async function uploadStreamToLink(
@@ -828,6 +870,101 @@ describe("MCP expense receipt upload links", () => {
     expect(expired.status).toBe(404);
     expect(expired.json.error).toBe(INVALID_UPLOAD_TOKEN_ERROR);
     expect(expired.bodyRead).toBe(false);
+  });
+
+  it("retains an unexpired pending claim across routine auth cleanup and purges it once completed", async () => {
+    const app = await setupOwner();
+    const token = await createPat(app, { name: "Owner MCP" });
+    const expenseSourceId = await createExpense(app);
+    const minted = await callUploadTool(app, token, { expenseSourceId });
+    expect(minted.isError).toBe(false);
+
+    let pendingRowsAfterPurge = -1;
+    const res = await uploadMultipartStreamWithHook(
+      app,
+      minted.data.uploadUrl,
+      "receipt.pdf",
+      PDF_BYTES,
+      "application/pdf",
+      () => {
+        // Routine cleanup runs while the upload is claimed and its multipart body is streaming.
+        purgeExpiredAuthRows(app.sqlite);
+        const row = app.sqlite
+          .prepare("SELECT COUNT(*) AS n FROM mcp_upload_tokens WHERE claim_hash IS NOT NULL")
+          .get() as { n: number };
+        pendingRowsAfterPurge = row.n;
+      },
+    );
+
+    expect(pendingRowsAfterPurge).toBe(1);
+    expect(res.status).toBe(201);
+    expect(app.storage.objects.size).toBe(1);
+
+    // Once completed (claim_hash cleared), routine cleanup removes the finished row.
+    purgeExpiredAuthRows(app.sqlite);
+    expect(app.sqlite.prepare("SELECT COUNT(*) AS n FROM mcp_upload_tokens").get()).toEqual({
+      n: 0,
+    });
+  });
+
+  it("rejects an upload when the internal claim expires between authentication and completion", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-04-10T12:00:00.000Z"));
+
+    const app = await setupOwner();
+    const token = await createPat(app, { name: "Owner MCP" });
+    const expenseSourceId = await createExpense(app);
+    const minted = await callUploadTool(app, token, { expenseSourceId });
+    expect(minted.isError).toBe(false);
+
+    const res = await uploadMultipartStreamWithHook(
+      app,
+      minted.data.uploadUrl,
+      "slow.pdf",
+      PDF_BYTES,
+      "application/pdf",
+      () => {
+        vi.advanceTimersByTime(MCP_UPLOAD_CLAIM_TTL_MS + 1000);
+      },
+    );
+
+    expect(res.status).toBe(404);
+    expect(res.json.error).toBe(INVALID_UPLOAD_TOKEN_ERROR);
+    expect(app.storage.objects.size).toBe(0);
+    expect(app.sqlite.prepare("SELECT COUNT(*) AS n FROM files").get()).toEqual({ n: 0 });
+
+    // Routine cleanup removes the expired pending claim.
+    purgeExpiredAuthRows(app.sqlite);
+    expect(app.sqlite.prepare("SELECT COUNT(*) AS n FROM mcp_upload_tokens").get()).toEqual({
+      n: 0,
+    });
+  });
+
+  it("clears the pending claim when multipart parsing fails after claiming", async () => {
+    const app = await setupOwner();
+    const token = await createPat(app, { name: "Owner MCP" });
+    const expenseSourceId = await createExpense(app);
+
+    const minted = await callUploadTool(app, token, { expenseSourceId });
+    expect(minted.isError).toBe(false);
+
+    // Malformed multipart payload triggers 400 after the token is claimed.
+    const malformed = await uploadToLink(app, minted.data.uploadUrl, "not-valid-multipart-body", {
+      "Content-Type": "multipart/form-data; boundary=---missing",
+    });
+    expect(malformed.status).toBe(400);
+
+    // Token stays marked used, while its pending claim fields are immediately cleared.
+    const row = app.sqlite
+      .prepare("SELECT used_at, claim_hash, claim_expires_at FROM mcp_upload_tokens")
+      .get() as {
+      used_at: string | null;
+      claim_hash: string | null;
+      claim_expires_at: string | null;
+    };
+    expect(row.used_at).not.toBeNull();
+    expect(row.claim_hash).toBeNull();
+    expect(row.claim_expires_at).toBeNull();
   });
 
   it("requires multipart/form-data on MCP upload links while leaving /api/files/upload JSON base64 intact", async () => {

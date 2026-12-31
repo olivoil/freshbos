@@ -161,6 +161,20 @@ export function textOf(value: unknown): string | undefined {
 // Body readers for the upload-style endpoints (multipart form or JSON)
 // ---------------------------------------------------------------------------
 
+async function extractMultipartFile(
+  form: FormData,
+): Promise<{ filename: string; bytes: Uint8Array<ArrayBuffer> } | null> {
+  const uploaded = form.get("file") ?? form.get("receipt");
+  if (!uploaded || typeof uploaded !== "object") return null;
+  if (uploaded.size > MAX_UPLOAD_BYTES) throw new ApiError(413, TOO_LARGE_ERROR);
+  const bytes = new Uint8Array(await uploaded.arrayBuffer());
+  if (bytes.byteLength > MAX_UPLOAD_BYTES) throw new ApiError(413, TOO_LARGE_ERROR);
+  return {
+    filename: (uploaded.name || "upload").slice(0, 500),
+    bytes,
+  };
+}
+
 /**
  * POST /api/files/upload: a multipart form (`file` or `receipt`, plus entityType / entitySourceId /
  * expenseSourceId / relation) or JSON (`filename` + `base64` or `dataUrl`). The op sniffs and checks
@@ -176,11 +190,10 @@ export async function readUpload(request: Request): Promise<z.infer<typeof Uploa
 
   if (isMultipart(request)) {
     const form = await parseMultipart(request, raw);
-    const uploaded = form.get("file") ?? form.get("receipt");
-    if (uploaded && typeof uploaded === "object") {
-      if (uploaded.size > MAX_UPLOAD_BYTES) throw new ApiError(413, TOO_LARGE_ERROR);
-      filename = uploaded.name || filename;
-      bytes = new Uint8Array(await uploaded.arrayBuffer());
+    const extracted = await extractMultipartFile(form);
+    if (extracted) {
+      filename = extracted.filename;
+      bytes = extracted.bytes;
     }
     entityType = textOf(field(form.get("entityType"))) ?? entityType;
     entitySourceId =
@@ -217,16 +230,9 @@ export async function readMultipartUpload(
   if (!isMultipart(request)) throw new ApiError(415, "Content-Type must be multipart/form-data");
   const raw = await readBodyBytes(request, UPLOAD_BODY_LIMIT, TOO_LARGE_ERROR);
   const form = await parseMultipart(request, raw);
-  const uploaded = form.get("file") ?? form.get("receipt");
-  if (!uploaded || typeof uploaded !== "object")
-    throw new ApiError(400, "No file payload provided");
-  if (uploaded.size > MAX_UPLOAD_BYTES) throw new ApiError(413, TOO_LARGE_ERROR);
-  const bytes = new Uint8Array(await uploaded.arrayBuffer());
-  if (bytes.byteLength > MAX_UPLOAD_BYTES) throw new ApiError(413, TOO_LARGE_ERROR);
-  return {
-    filename: (uploaded.name || "upload").slice(0, 500),
-    bytes,
-  };
+  const extracted = await extractMultipartFile(form);
+  if (!extracted) throw new ApiError(400, "No file payload provided");
+  return extracted;
 }
 
 /** importFrom of a statement import: omitted (the account's start date), or a date, or "" / null for none. */

@@ -39,6 +39,8 @@ const SESSION_REFRESH_THRESHOLD_MS = 7 * 24 * 60 * 60 * 1000;
 export const RESET_TOKEN_TTL_MS = 30 * 60 * 1000;
 export const INVITE_TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const MCP_UPLOAD_TOKEN_TTL_MS = 15 * 60 * 1000;
+/** Explicit lifetime for an internal claimed upload between auth and multipart completion. */
+export const MCP_UPLOAD_CLAIM_TTL_MS = 2 * 60 * 1000;
 
 /** Shared per-IP failed-credential bucket for /api/* bearer tokens and invalid MCP upload tokens. */
 export const API_FAILED_AUTH_IP_PREFIX = "api-failed-bearer-ip:";
@@ -132,7 +134,8 @@ const AUTH_DDL = [
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL,
     used_at TEXT,
-    claim_hash TEXT
+    claim_hash TEXT,
+    claim_expires_at TEXT
   )`,
   `CREATE INDEX IF NOT EXISTS mcp_upload_tokens_expires_idx ON mcp_upload_tokens(expires_at)`,
   `CREATE INDEX IF NOT EXISTS mcp_upload_tokens_claim_idx ON mcp_upload_tokens(claim_hash)`,
@@ -573,11 +576,18 @@ export function revokeUserSessions(
  * the previous version left them, for a rollback (src/server/directory/identity.ts).
  */
 export function purgeExpiredAuthRows(sqlite: SqlLike): void {
+  const now = nowIso();
   const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
   sqlite.prepare("DELETE FROM auth_rate_limits WHERE reset_at <= ?").run(Date.now());
+  // Retain unexpired pending claims (claim_hash IS NOT NULL AND claim_expires_at > now) so
+  // routine cleanup never invalidates an in-progress upload while its multipart body is being read.
   sqlite
-    .prepare("DELETE FROM mcp_upload_tokens WHERE expires_at < ? OR used_at IS NOT NULL")
-    .run(cutoff);
+    .prepare(
+      `DELETE FROM mcp_upload_tokens
+       WHERE (claim_hash IS NULL AND (expires_at < ? OR used_at IS NOT NULL))
+          OR (claim_hash IS NOT NULL AND (claim_expires_at IS NULL OR claim_expires_at <= ?))`,
+    )
+    .run(cutoff, now);
   purgeExpiredClientPortalRows(sqlite);
 }
 
@@ -776,23 +786,27 @@ export function createMcpUploadToken(
 /**
  * Atomically claims a single-use MCP receipt upload token before the HTTP body is buffered.
  * Marks the token used immediately so concurrent requests fail before reading their body, and
- * binds a one-time `claimToken` (stored hashed) for the follow-up upload op.
+ * binds a short-lived one-time `claimToken` (stored hashed with an explicit `claim_expires_at`)
+ * for the follow-up upload op.
  */
 export function claimMcpUploadToken(
   sqlite: SqlLike,
   token: string,
+  claimTtlMs: number = MCP_UPLOAD_CLAIM_TTL_MS,
 ): { claimToken: string; grant: McpUploadTokenGrant } | null {
   if (!token || token.length < 20 || token.length > 200) return null;
-  const now = nowIso();
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
+  const claimExpiresAt = new Date(nowMs + claimTtlMs).toISOString();
   const claimToken = randomToken(32);
   const row = sqlite
     .prepare(
       `UPDATE mcp_upload_tokens
-       SET used_at = ?, claim_hash = ?
+       SET used_at = ?, claim_hash = ?, claim_expires_at = ?
        WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?
        RETURNING user_source_id, expense_source_id, replace_existing, expires_at`,
     )
-    .get(now, sha256Hex(claimToken), sha256Hex(token), now) as
+    .get(now, sha256Hex(claimToken), claimExpiresAt, sha256Hex(token), now) as
     | {
         user_source_id: string;
         expense_source_id: string;
@@ -814,29 +828,32 @@ export function claimMcpUploadToken(
 
 /** Clears a pending upload claim while keeping the original upload token marked used. */
 export function clearMcpUploadClaim(sqlite: SqlLike, claimToken: string): void {
-  if (!claimToken) return;
+  if (!claimToken || claimToken.length < 20 || claimToken.length > 200) return;
   sqlite
-    .prepare("UPDATE mcp_upload_tokens SET claim_hash = NULL WHERE claim_hash = ?")
+    .prepare(
+      "UPDATE mcp_upload_tokens SET claim_hash = NULL, claim_expires_at = NULL WHERE claim_hash = ?",
+    )
     .run(sha256Hex(claimToken));
 }
 
 /**
  * Atomically consumes a previously claimed MCP receipt upload grant. Returns null if the claim
- * is unknown or has already been consumed.
+ * is unknown, already consumed, or past its explicit expiry.
  */
 export function consumeMcpUploadClaim(
   sqlite: SqlLike,
   claimToken: string,
 ): McpUploadTokenGrant | null {
   if (!claimToken || claimToken.length < 20 || claimToken.length > 200) return null;
+  const now = nowIso();
   const row = sqlite
     .prepare(
       `UPDATE mcp_upload_tokens
-       SET claim_hash = NULL
-       WHERE claim_hash = ?
+       SET claim_hash = NULL, claim_expires_at = NULL
+       WHERE claim_hash = ? AND claim_expires_at > ?
        RETURNING user_source_id, expense_source_id, replace_existing, expires_at`,
     )
-    .get(sha256Hex(claimToken)) as
+    .get(sha256Hex(claimToken), now) as
     | {
         user_source_id: string;
         expense_source_id: string;

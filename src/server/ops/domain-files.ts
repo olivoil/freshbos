@@ -37,6 +37,7 @@ import {
 } from "../repositories/files";
 import { inTransaction } from "../repositories/resources";
 import { checkApiEndpointPermission } from "../../shared/api-permissions";
+import { scrubText } from "../../shared/error-scrub";
 import { assertClientRefsVisible, assertVisible, canSeeClient, scopeOf } from "./record-scope";
 import { canSeeProject, ownsExpense } from "../services/record-scope";
 import { asClientError, PathId, stringOrNull } from "./domain-shared";
@@ -548,9 +549,10 @@ export async function storeUpload(
       const { storageKey } = deleteFileRecord(db, fileSourceId);
       if (storageKey && ctx.storage.delete) {
         await ctx.storage.delete(storageKey).catch((deleteErr) => {
+          const rawMessage = deleteErr instanceof Error ? deleteErr.message : String(deleteErr);
           console.warn("Failed to delete orphaned upload object from storage", {
             fileSourceId,
-            error: deleteErr instanceof Error ? deleteErr.message : String(deleteErr),
+            error: scrubText(rawMessage).slice(0, 200),
           });
         });
       }
@@ -685,6 +687,20 @@ export const claimExpenseReceiptUpload = defineOp({
       throw err;
     }
     return { claimToken: claimed.claimToken };
+  },
+});
+
+export const ReleaseExpenseReceiptUploadInput = z.object({
+  claimToken: z.string(),
+});
+
+/** Clears a pending upload claim when request body reading fails after authentication. */
+export const releaseExpenseReceiptUpload = defineOp({
+  access: "public",
+  input: ReleaseExpenseReceiptUploadInput,
+  run: (ctx, input) => {
+    clearMcpUploadClaim(ctx.sqlite, input.claimToken);
+    return { ok: true as const };
   },
 });
 

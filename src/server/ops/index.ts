@@ -77,6 +77,7 @@ export const ops = {
   "backups.offsite.google.disconnect": offsiteBackups.googleDisconnect,
   "mcp.handle": mcp.handle,
   "mcp.claimExpenseReceiptUpload": domainFiles.claimExpenseReceiptUpload,
+  "mcp.releaseExpenseReceiptUpload": domainFiles.releaseExpenseReceiptUpload,
   "mcp.uploadExpenseReceipt": domainFiles.uploadExpenseReceipt,
   ...publicOps,
   ...clientPortalOps,
