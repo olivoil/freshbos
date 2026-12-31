@@ -33,6 +33,7 @@ const ALWAYS_CLEARED = [
   ...RESTORE_CLEARED_TABLES,
   "auth_sessions",
   "auth_tokens",
+  "mcp_upload_tokens",
   "plugin_connections",
 ];
 

@@ -520,6 +520,8 @@ function csrfBlocked(request: Request, policy: ReturnType<typeof originPolicy>):
   const method = request.method;
   if (method === "GET" || method === "HEAD" || method === "OPTIONS") return false;
   if (new URL(request.url).pathname.startsWith("/api/webhooks/")) return false;
+  if (/^\/api\/mcp\/(?:biz_[a-f0-9]{10}\/)?uploads\/[^/]+\/?$/.test(new URL(request.url).pathname))
+    return false;
   if (isOpenOAuthPath(request)) return false;
   if ((request.headers.get("authorization") ?? "").toLowerCase().startsWith("bearer "))
     return false;

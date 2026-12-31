@@ -144,8 +144,10 @@ On expenses and bills, those fields are money.
 
 ### Expenses & Payments
 
-- `list_expenses`, `get_expense`, `create_expense`, `update_expense`, `find_duplicate_expenses`
+- `list_expenses`, `get_expense`, `create_expense`, `update_expense`, `create_expense_receipt_upload`, `find_duplicate_expenses`
 - `list_payments`, `create_payment`
+
+`create_expense_receipt_upload` mints a short-lived (15-minute), single-use upload URL (`POST /api/mcp/uploads/<token>`, or `POST /api/mcp/<business id>/uploads/<token>` for another business) for attaching a PDF or image receipt (up to 10 MB) to an existing expense with a normal `multipart/form-data` request (for example `curl -F file=@receipt.pdf <uploadUrl>`). Uploading directly over HTTP keeps binary receipt bytes out of model output tokens, conversation transcripts and provider logs. It requires write access to the expense (and refuses to overwrite an existing receipt unless `replace: true`); the upload endpoint authenticates by the single-use token only, re-checks access and expense state before attaching, and counts invalid, expired or reused tokens toward the per-IP failed-request limit.
 
 Pass a unique `clientRequestId` (such as a UUID) on money-creating tool calls (`create_invoice`, `generate_invoice_from_time`, `create_payment`, `create_expense`, `create_resource` for `bills`, `billPayments`, `creditNotes`, `otherIncomes`, `manualJournalEntries`, and `invoice_action` with `apply_credit` or `duplicate`) so a retried call counts once and returns the original record instead of creating a duplicate.
 

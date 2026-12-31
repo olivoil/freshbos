@@ -20,6 +20,7 @@ import { clientPortalTeamOps } from "./client-portal-team";
 import * as demo from "./demo";
 import { documentCommentOps } from "./document-comments";
 import { domainOps } from "./domain";
+import * as domainFiles from "./domain-files";
 import { freshbooksImportOps } from "./freshbooks-import";
 import * as mcp from "./mcp";
 import * as accessReview from "./access-review";
@@ -75,6 +76,7 @@ export const ops = {
   "backups.offsite.google.callback": offsiteBackups.googleCallback,
   "backups.offsite.google.disconnect": offsiteBackups.googleDisconnect,
   "mcp.handle": mcp.handle,
+  "mcp.uploadExpenseReceipt": domainFiles.uploadExpenseReceipt,
   ...publicOps,
   ...clientPortalOps,
   ...clientPortalPayOps,

@@ -303,6 +303,7 @@ import { Route as ApiInvoicesSourceIdClientViewRouteImport } from "./routes/api/
 import { Route as ApiInvoicesSourceIdCommentsRouteImport } from "./routes/api/invoices/$sourceId/comments"
 import { Route as ApiInvoicesSourceIdPdfRouteImport } from "./routes/api/invoices/$sourceId/pdf"
 import { Route as ApiInvoicesSourceIdShareLinkRouteImport } from "./routes/api/invoices/$sourceId/share-link"
+import { Route as ApiMcpUploadsTokenRouteImport } from "./routes/api/mcp/uploads/$token"
 import { Route as ApiPaymentsSourceIdRefundRouteImport } from "./routes/api/payments/$sourceId/refund"
 import { Route as ApiPaymentsSourceIdThankYouRouteImport } from "./routes/api/payments/$sourceId/thank-you"
 import { Route as ApiPluginsIdSyncRouteImport } from "./routes/api/plugins/$id/sync"
@@ -366,6 +367,7 @@ import { Route as ApiInvoicesSourceIdAttachmentsFileSourceIdRouteImport } from "
 import { Route as ApiInvoicesSourceIdChargeConfirmRouteImport } from "./routes/api/invoices/$sourceId/charge/confirm"
 import { Route as ApiInvoicesSourceIdChargePaypalHoldRouteImport } from "./routes/api/invoices/$sourceId/charge/paypal-hold"
 import { Route as ApiInvoicesSourceIdChargePendingRouteImport } from "./routes/api/invoices/$sourceId/charge/pending"
+import { Route as ApiMcpBusinessIdUploadsTokenRouteImport } from "./routes/api/mcp/$businessId/uploads/$token"
 import { Route as ApiPortalAgreementsSourceIdDeclineRouteImport } from "./routes/api/portal/agreements/$sourceId/decline"
 import { Route as ApiPortalAgreementsSourceIdPdfRouteImport } from "./routes/api/portal/agreements/$sourceId/pdf"
 import { Route as ApiPortalAgreementsSourceIdSignRouteImport } from "./routes/api/portal/agreements/$sourceId/sign"
@@ -1957,6 +1959,11 @@ const ApiInvoicesSourceIdShareLinkRoute =
     path: "/api/invoices/$sourceId/share-link",
     getParentRoute: () => rootRouteImport,
   } as any)
+const ApiMcpUploadsTokenRoute = ApiMcpUploadsTokenRouteImport.update({
+  id: "/uploads/$token",
+  path: "/uploads/$token",
+  getParentRoute: () => ApiMcpRoute,
+} as any)
 const ApiPaymentsSourceIdRefundRoute =
   ApiPaymentsSourceIdRefundRouteImport.update({
     id: "/api/payments/$sourceId/refund",
@@ -2326,6 +2333,12 @@ const ApiInvoicesSourceIdChargePendingRoute =
     path: "/pending",
     getParentRoute: () => ApiInvoicesSourceIdChargeRoute,
   } as any)
+const ApiMcpBusinessIdUploadsTokenRoute =
+  ApiMcpBusinessIdUploadsTokenRouteImport.update({
+    id: "/uploads/$token",
+    path: "/uploads/$token",
+    getParentRoute: () => ApiMcpBusinessIdRoute,
+  } as any)
 const ApiPortalAgreementsSourceIdDeclineRoute =
   ApiPortalAgreementsSourceIdDeclineRouteImport.update({
     id: "/decline",
@@ -2692,7 +2705,7 @@ export interface FileRoutesByFullPath {
   "/api/invoices/list": typeof ApiInvoicesListRoute
   "/api/invoices/next-number": typeof ApiInvoicesNextNumberRoute
   "/api/invoices/print": typeof ApiInvoicesPrintRoute
-  "/api/mcp/$businessId": typeof ApiMcpBusinessIdRoute
+  "/api/mcp/$businessId": typeof ApiMcpBusinessIdRouteWithChildren
   "/api/notifications/$id": typeof ApiNotificationsIdRoute
   "/api/notifications/mark-read": typeof ApiNotificationsMarkReadRoute
   "/api/notifications/preferences": typeof ApiNotificationsPreferencesRoute
@@ -2826,6 +2839,7 @@ export interface FileRoutesByFullPath {
   "/api/invoices/$sourceId/comments": typeof ApiInvoicesSourceIdCommentsRoute
   "/api/invoices/$sourceId/pdf": typeof ApiInvoicesSourceIdPdfRoute
   "/api/invoices/$sourceId/share-link": typeof ApiInvoicesSourceIdShareLinkRoute
+  "/api/mcp/uploads/$token": typeof ApiMcpUploadsTokenRoute
   "/api/payments/$sourceId/refund": typeof ApiPaymentsSourceIdRefundRoute
   "/api/payments/$sourceId/thank-you": typeof ApiPaymentsSourceIdThankYouRoute
   "/api/plugins/$id/sync": typeof ApiPluginsIdSyncRoute
@@ -2889,6 +2903,7 @@ export interface FileRoutesByFullPath {
   "/api/invoices/$sourceId/charge/confirm": typeof ApiInvoicesSourceIdChargeConfirmRoute
   "/api/invoices/$sourceId/charge/paypal-hold": typeof ApiInvoicesSourceIdChargePaypalHoldRoute
   "/api/invoices/$sourceId/charge/pending": typeof ApiInvoicesSourceIdChargePendingRoute
+  "/api/mcp/$businessId/uploads/$token": typeof ApiMcpBusinessIdUploadsTokenRoute
   "/api/portal/agreements/$sourceId/decline": typeof ApiPortalAgreementsSourceIdDeclineRoute
   "/api/portal/agreements/$sourceId/pdf": typeof ApiPortalAgreementsSourceIdPdfRoute
   "/api/portal/agreements/$sourceId/sign": typeof ApiPortalAgreementsSourceIdSignRoute
@@ -3085,7 +3100,7 @@ export interface FileRoutesByTo {
   "/api/invoices/list": typeof ApiInvoicesListRoute
   "/api/invoices/next-number": typeof ApiInvoicesNextNumberRoute
   "/api/invoices/print": typeof ApiInvoicesPrintRoute
-  "/api/mcp/$businessId": typeof ApiMcpBusinessIdRoute
+  "/api/mcp/$businessId": typeof ApiMcpBusinessIdRouteWithChildren
   "/api/notifications/$id": typeof ApiNotificationsIdRoute
   "/api/notifications/mark-read": typeof ApiNotificationsMarkReadRoute
   "/api/notifications/preferences": typeof ApiNotificationsPreferencesRoute
@@ -3219,6 +3234,7 @@ export interface FileRoutesByTo {
   "/api/invoices/$sourceId/comments": typeof ApiInvoicesSourceIdCommentsRoute
   "/api/invoices/$sourceId/pdf": typeof ApiInvoicesSourceIdPdfRoute
   "/api/invoices/$sourceId/share-link": typeof ApiInvoicesSourceIdShareLinkRoute
+  "/api/mcp/uploads/$token": typeof ApiMcpUploadsTokenRoute
   "/api/payments/$sourceId/refund": typeof ApiPaymentsSourceIdRefundRoute
   "/api/payments/$sourceId/thank-you": typeof ApiPaymentsSourceIdThankYouRoute
   "/api/plugins/$id/sync": typeof ApiPluginsIdSyncRoute
@@ -3282,6 +3298,7 @@ export interface FileRoutesByTo {
   "/api/invoices/$sourceId/charge/confirm": typeof ApiInvoicesSourceIdChargeConfirmRoute
   "/api/invoices/$sourceId/charge/paypal-hold": typeof ApiInvoicesSourceIdChargePaypalHoldRoute
   "/api/invoices/$sourceId/charge/pending": typeof ApiInvoicesSourceIdChargePendingRoute
+  "/api/mcp/$businessId/uploads/$token": typeof ApiMcpBusinessIdUploadsTokenRoute
   "/api/portal/agreements/$sourceId/decline": typeof ApiPortalAgreementsSourceIdDeclineRoute
   "/api/portal/agreements/$sourceId/pdf": typeof ApiPortalAgreementsSourceIdPdfRoute
   "/api/portal/agreements/$sourceId/sign": typeof ApiPortalAgreementsSourceIdSignRoute
@@ -3479,7 +3496,7 @@ export interface FileRoutesById {
   "/api/invoices/list": typeof ApiInvoicesListRoute
   "/api/invoices/next-number": typeof ApiInvoicesNextNumberRoute
   "/api/invoices/print": typeof ApiInvoicesPrintRoute
-  "/api/mcp/$businessId": typeof ApiMcpBusinessIdRoute
+  "/api/mcp/$businessId": typeof ApiMcpBusinessIdRouteWithChildren
   "/api/notifications/$id": typeof ApiNotificationsIdRoute
   "/api/notifications/mark-read": typeof ApiNotificationsMarkReadRoute
   "/api/notifications/preferences": typeof ApiNotificationsPreferencesRoute
@@ -3613,6 +3630,7 @@ export interface FileRoutesById {
   "/api/invoices/$sourceId/comments": typeof ApiInvoicesSourceIdCommentsRoute
   "/api/invoices/$sourceId/pdf": typeof ApiInvoicesSourceIdPdfRoute
   "/api/invoices/$sourceId/share-link": typeof ApiInvoicesSourceIdShareLinkRoute
+  "/api/mcp/uploads/$token": typeof ApiMcpUploadsTokenRoute
   "/api/payments/$sourceId/refund": typeof ApiPaymentsSourceIdRefundRoute
   "/api/payments/$sourceId/thank-you": typeof ApiPaymentsSourceIdThankYouRoute
   "/api/plugins/$id/sync": typeof ApiPluginsIdSyncRoute
@@ -3676,6 +3694,7 @@ export interface FileRoutesById {
   "/api/invoices/$sourceId/charge/confirm": typeof ApiInvoicesSourceIdChargeConfirmRoute
   "/api/invoices/$sourceId/charge/paypal-hold": typeof ApiInvoicesSourceIdChargePaypalHoldRoute
   "/api/invoices/$sourceId/charge/pending": typeof ApiInvoicesSourceIdChargePendingRoute
+  "/api/mcp/$businessId/uploads/$token": typeof ApiMcpBusinessIdUploadsTokenRoute
   "/api/portal/agreements/$sourceId/decline": typeof ApiPortalAgreementsSourceIdDeclineRoute
   "/api/portal/agreements/$sourceId/pdf": typeof ApiPortalAgreementsSourceIdPdfRoute
   "/api/portal/agreements/$sourceId/sign": typeof ApiPortalAgreementsSourceIdSignRoute
@@ -4008,6 +4027,7 @@ export interface FileRouteTypes {
     | "/api/invoices/$sourceId/comments"
     | "/api/invoices/$sourceId/pdf"
     | "/api/invoices/$sourceId/share-link"
+    | "/api/mcp/uploads/$token"
     | "/api/payments/$sourceId/refund"
     | "/api/payments/$sourceId/thank-you"
     | "/api/plugins/$id/sync"
@@ -4071,6 +4091,7 @@ export interface FileRouteTypes {
     | "/api/invoices/$sourceId/charge/confirm"
     | "/api/invoices/$sourceId/charge/paypal-hold"
     | "/api/invoices/$sourceId/charge/pending"
+    | "/api/mcp/$businessId/uploads/$token"
     | "/api/portal/agreements/$sourceId/decline"
     | "/api/portal/agreements/$sourceId/pdf"
     | "/api/portal/agreements/$sourceId/sign"
@@ -4401,6 +4422,7 @@ export interface FileRouteTypes {
     | "/api/invoices/$sourceId/comments"
     | "/api/invoices/$sourceId/pdf"
     | "/api/invoices/$sourceId/share-link"
+    | "/api/mcp/uploads/$token"
     | "/api/payments/$sourceId/refund"
     | "/api/payments/$sourceId/thank-you"
     | "/api/plugins/$id/sync"
@@ -4464,6 +4486,7 @@ export interface FileRouteTypes {
     | "/api/invoices/$sourceId/charge/confirm"
     | "/api/invoices/$sourceId/charge/paypal-hold"
     | "/api/invoices/$sourceId/charge/pending"
+    | "/api/mcp/$businessId/uploads/$token"
     | "/api/portal/agreements/$sourceId/decline"
     | "/api/portal/agreements/$sourceId/pdf"
     | "/api/portal/agreements/$sourceId/sign"
@@ -4794,6 +4817,7 @@ export interface FileRouteTypes {
     | "/api/invoices/$sourceId/comments"
     | "/api/invoices/$sourceId/pdf"
     | "/api/invoices/$sourceId/share-link"
+    | "/api/mcp/uploads/$token"
     | "/api/payments/$sourceId/refund"
     | "/api/payments/$sourceId/thank-you"
     | "/api/plugins/$id/sync"
@@ -4857,6 +4881,7 @@ export interface FileRouteTypes {
     | "/api/invoices/$sourceId/charge/confirm"
     | "/api/invoices/$sourceId/charge/paypal-hold"
     | "/api/invoices/$sourceId/charge/pending"
+    | "/api/mcp/$businessId/uploads/$token"
     | "/api/portal/agreements/$sourceId/decline"
     | "/api/portal/agreements/$sourceId/pdf"
     | "/api/portal/agreements/$sourceId/sign"
@@ -7188,6 +7213,13 @@ declare module "@tanstack/react-router" {
       preLoaderRoute: typeof ApiInvoicesSourceIdShareLinkRouteImport
       parentRoute: typeof rootRouteImport
     }
+    "/api/mcp/uploads/$token": {
+      id: "/api/mcp/uploads/$token"
+      path: "/uploads/$token"
+      fullPath: "/api/mcp/uploads/$token"
+      preLoaderRoute: typeof ApiMcpUploadsTokenRouteImport
+      parentRoute: typeof ApiMcpRoute
+    }
     "/api/payments/$sourceId/refund": {
       id: "/api/payments/$sourceId/refund"
       path: "/api/payments/$sourceId/refund"
@@ -7628,6 +7660,13 @@ declare module "@tanstack/react-router" {
       fullPath: "/api/invoices/$sourceId/charge/pending"
       preLoaderRoute: typeof ApiInvoicesSourceIdChargePendingRouteImport
       parentRoute: typeof ApiInvoicesSourceIdChargeRoute
+    }
+    "/api/mcp/$businessId/uploads/$token": {
+      id: "/api/mcp/$businessId/uploads/$token"
+      path: "/uploads/$token"
+      fullPath: "/api/mcp/$businessId/uploads/$token"
+      preLoaderRoute: typeof ApiMcpBusinessIdUploadsTokenRouteImport
+      parentRoute: typeof ApiMcpBusinessIdRoute
     }
     "/api/portal/agreements/$sourceId/decline": {
       id: "/api/portal/agreements/$sourceId/decline"
@@ -8176,12 +8215,25 @@ const ApiFilesRouteWithChildren = ApiFilesRoute._addFileChildren(
   ApiFilesRouteChildren,
 )
 
+interface ApiMcpBusinessIdRouteChildren {
+  ApiMcpBusinessIdUploadsTokenRoute: typeof ApiMcpBusinessIdUploadsTokenRoute
+}
+
+const ApiMcpBusinessIdRouteChildren: ApiMcpBusinessIdRouteChildren = {
+  ApiMcpBusinessIdUploadsTokenRoute: ApiMcpBusinessIdUploadsTokenRoute,
+}
+
+const ApiMcpBusinessIdRouteWithChildren =
+  ApiMcpBusinessIdRoute._addFileChildren(ApiMcpBusinessIdRouteChildren)
+
 interface ApiMcpRouteChildren {
-  ApiMcpBusinessIdRoute: typeof ApiMcpBusinessIdRoute
+  ApiMcpBusinessIdRoute: typeof ApiMcpBusinessIdRouteWithChildren
+  ApiMcpUploadsTokenRoute: typeof ApiMcpUploadsTokenRoute
 }
 
 const ApiMcpRouteChildren: ApiMcpRouteChildren = {
-  ApiMcpBusinessIdRoute: ApiMcpBusinessIdRoute,
+  ApiMcpBusinessIdRoute: ApiMcpBusinessIdRouteWithChildren,
+  ApiMcpUploadsTokenRoute: ApiMcpUploadsTokenRoute,
 }
 
 const ApiMcpRouteWithChildren =

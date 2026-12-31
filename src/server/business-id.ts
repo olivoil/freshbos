@@ -28,8 +28,10 @@ export const BUSINESS_QUERY = "business";
 
 /** Path patterns that carry the business themselves. */
 const PUBLIC_TOKEN_PATH = /^\/api\/public\/(?:invoices|estimates|agreements)\/([^/]+)/;
-const FIRST_BUSINESS_PATH = /^\/api\/(?:webhooks\/(?:stripe|paypal|plaid)|mcp)\/?$/;
-const ID_IN_PATH = /^\/api\/(?:webhooks\/(?:stripe|paypal|plaid)|mcp)\/([^/]+)\/?$/;
+const FIRST_BUSINESS_PATH =
+  /^\/api\/(?:webhooks\/(?:stripe|paypal|plaid)|mcp|mcp\/uploads\/[^/]+)\/?$/;
+const ID_IN_PATH =
+  /^\/api\/(?:(?:webhooks\/(?:stripe|paypal|plaid)|mcp)\/([^/]+)|mcp\/([^/]+)\/uploads\/[^/]+)\/?$/;
 const CLIENT_FACING_PATH = /^\/api\/(?:public|portal)(?:\/|$)/;
 
 function cookieValue(cookie: string | null, name: string): string | null {
@@ -81,11 +83,14 @@ function requestedBusinessOf(request: Request): {
     }
     return { id: businessOfToken(token), source: "path" };
   }
-  const inPath = ID_IN_PATH.exec(path);
-  if (inPath) return { id: isBusinessId(inPath[1]) ? inPath[1] : "invalid", source: "path" };
-  // The bare MCP endpoint and webhook URLs are business #1's, whatever else the request names: a
-  // connected app's token (or a webhook secret) is bound to its endpoint's business.
+  // The bare MCP endpoint, business #1 MCP upload links, and webhook URLs are business #1's,
+  // whatever else the request names: tokens and webhook secrets are bound to their business.
   if (FIRST_BUSINESS_PATH.test(path)) return { id: null, source: "path" };
+  const inPath = ID_IN_PATH.exec(path);
+  if (inPath) {
+    const id = inPath[1] ?? inPath[2];
+    return { id: isBusinessId(id) ? id : "invalid", source: "path" };
+  }
   const named = (value: string | null): string | null | "invalid" =>
     value === null || value === "" ? null : isBusinessId(value) ? value : "invalid";
   const header = named(

@@ -3,6 +3,7 @@ import { eq } from "drizzle-orm";
 import { z } from "zod";
 import { files } from "../../db/schema";
 import {
+  ALLOWED_UPLOAD_TYPES,
   MAX_UPLOAD_BYTES,
   displayFilename,
   safeFilename,
@@ -11,6 +12,18 @@ import {
   sniffProjectFileType,
   storageExtension,
 } from "../file-storage";
+import { originOf } from "../auth/mcp-http";
+import { nonPrimaryBusinessId } from "../business-context";
+import { rateLimitIp } from "../client-ip";
+import { getTeamMemberByUserId } from "../services/auth-service";
+import {
+  API_FAILED_AUTH_IP_PREFIX,
+  API_FAILED_AUTH_LIMIT,
+  API_FAILED_AUTH_WINDOW_MS,
+  consumeMcpUploadToken,
+  createMcpUploadToken,
+  durableRateLimit,
+} from "../services/auth-store";
 import {
   cleanRelation,
   deleteFileRecord,
@@ -32,6 +45,30 @@ export const UPLOAD_TYPE_ERROR =
   "Unsupported file type. Upload a PDF, PNG, JPEG, GIF, WebP or HEIC file.";
 export const PROJECT_FILE_TYPE_ERROR =
   "Unsupported file type. Upload a PDF, an image, a Word, Excel or PowerPoint file (.docx, .xlsx, .pptx), a CSV or text file, or a ZIP.";
+export const INVALID_UPLOAD_TOKEN_ERROR = "Upload link is invalid or expired";
+const RECEIPT_EXISTS_ERROR = "Expense already has a receipt. Pass replace: true to replace it.";
+const INACTIVE_STATUSES = new Set(["Suspended", "Archived", "Deleted"]);
+
+function hasExpenseAttachment(sqlite: OpContext["sqlite"], expenseSourceId: string): boolean {
+  const row = sqlite
+    .prepare(
+      `SELECT 1 AS ok FROM expense_attachments WHERE expense_source_id = ?
+       UNION ALL
+       SELECT 1 AS ok FROM file_links WHERE entity_type = 'expense' AND entity_source_id = ?
+       LIMIT 1`,
+    )
+    .get(expenseSourceId, expenseSourceId) as { ok: number } | undefined;
+  return Boolean(row);
+}
+
+function activeExpenseExists(sqlite: OpContext["sqlite"], expenseSourceId: string): boolean {
+  const row = sqlite
+    .prepare(
+      "SELECT 1 AS ok FROM expenses WHERE source_id = ? AND COALESCE(visibility_state, 0) != 1",
+    )
+    .get(expenseSourceId) as { ok: number } | undefined;
+  return Boolean(row);
+}
 
 function inferMediaType(filename: string): string {
   const ext = (filename.match(/\.[a-z0-9]+$/i)?.[0] ?? "").toLowerCase();
@@ -452,8 +489,13 @@ export async function storeUpload(
   input: z.infer<typeof UploadInput>,
   /** More provenance for the file row (e.g. which client uploaded it from the portal). */
   extraRaw: Record<string, unknown> = {},
-  /** A project file: documents, spreadsheets, text and ZIP files are allowed too. */
-  options: { projectFile?: boolean } = {},
+  /**
+   * Options:
+   * - `projectFile`: documents, spreadsheets, text and ZIP files are allowed too.
+   * - `beforeLink`: synchronous guard run immediately before linking; if it throws, the newly
+   *   stored file record and object are cleaned up before rethrowing.
+   */
+  options: { projectFile?: boolean; beforeLink?: () => void } = {},
 ) {
   const { db } = ctx;
   const { bytes, entityType, entitySourceId } = input;
@@ -490,9 +532,179 @@ export async function storeUpload(
       ...extraRaw,
     },
   });
-  if (entitySourceId) linkFileToEntity(db, { fileSourceId, entityType, entitySourceId, relation });
+  if (entitySourceId) {
+    try {
+      if (!fileEntityExists(db, entityType, entitySourceId))
+        throw new OpError(404, `${entityType} not found`);
+      options.beforeLink?.();
+      linkFileToEntity(db, { fileSourceId, entityType, entitySourceId, relation });
+    } catch (err) {
+      const { storageKey } = deleteFileRecord(db, fileSourceId);
+      if (storageKey && ctx.storage.delete)
+        await ctx.storage.delete(storageKey).catch(() => undefined);
+      throw err;
+    }
+  }
   return db.select().from(files).where(eq(files.sourceId, fileSourceId)).get()!;
 }
+
+export const CreateExpenseReceiptUploadInput = z.object({
+  expenseSourceId: PathId,
+  replace: z.boolean().default(false),
+});
+
+/**
+ * Mints a short-lived, single-use HTTP upload URL bound to one expense, member, business, and
+ * replace flag so an MCP assistant can upload a local receipt file directly via multipart HTTP
+ * without streaming base64 bytes through model output tokens.
+ */
+export const createExpenseReceiptUpload = defineOp({
+  access: "session",
+  input: CreateExpenseReceiptUploadInput,
+  run: (ctx, { expenseSourceId, replace }) => {
+    if (ctx.session?.readOnly)
+      throw new OpError(403, "Read-only tokens cannot create receipt upload links");
+    if (
+      !linksAllowed(ctx, [{ entityType: "expense", entitySourceId: expenseSourceId }], "write") ||
+      !activeExpenseExists(ctx.sqlite, expenseSourceId)
+    ) {
+      throw new OpError(404, "expense not found");
+    }
+    if (!replace && hasExpenseAttachment(ctx.sqlite, expenseSourceId))
+      throw new OpError(409, RECEIPT_EXISTS_ERROR);
+
+    const { token, expiresAt } = createMcpUploadToken(ctx.sqlite, {
+      userSourceId: ctx.session!.userSourceId,
+      expenseSourceId,
+      replace,
+    });
+    const baseUrl =
+      ctx.env.appUrl?.trim().replace(/\/+$/, "") ||
+      originOf(ctx.request.url, ctx.request.forwardedProto);
+    const businessId = nonPrimaryBusinessId(ctx.db);
+    const uploadPath = businessId
+      ? `/api/mcp/${encodeURIComponent(businessId)}/uploads/${token}`
+      : `/api/mcp/uploads/${token}`;
+    const uploadUrl = `${baseUrl}${uploadPath}`;
+    return {
+      uploadUrl,
+      method: "POST" as const,
+      field: "file" as const,
+      expiresAt: expiresAt.toISOString(),
+      maxBytes: MAX_UPLOAD_BYTES,
+      allowedTypes: Object.keys(ALLOWED_UPLOAD_TYPES),
+      example: `curl -F file=@receipt.pdf ${uploadUrl}`,
+    };
+  },
+});
+
+export const UploadExpenseReceiptInput = z.object({
+  token: z.string().min(1).max(300),
+  filename: z.string().max(500),
+  bytes: z.instanceof(Uint8Array),
+});
+
+/**
+ * POST /api/mcp/uploads/:token (and /api/mcp/:businessId/uploads/:token): authenticates strictly by
+ * the single-use upload token, re-verifies the member's access and expense state both before
+ * storage and right before linking, and attaches the uploaded file as the expense's receipt.
+ */
+export const uploadExpenseReceipt = defineOp({
+  access: "public",
+  input: UploadExpenseReceiptInput,
+  run: async (ctx, input) => {
+    const grant = consumeMcpUploadToken(ctx.sqlite, input.token);
+    if (!grant) {
+      const limit = durableRateLimit(
+        ctx.sqlite,
+        `${API_FAILED_AUTH_IP_PREFIX}${rateLimitIp(ctx.request.clientIp)}`,
+        API_FAILED_AUTH_LIMIT,
+        API_FAILED_AUTH_WINDOW_MS,
+      );
+      if (!limit.allowed) {
+        const retryAfterSeconds = Math.max(1, Math.ceil(limit.retryAfterMs / 1000));
+        throw new OpError(
+          429,
+          `Too many unauthorized API requests. Try again in ${retryAfterSeconds} seconds.`,
+          { retryAfterSeconds },
+        );
+      }
+      throw new OpError(404, INVALID_UPLOAD_TOKEN_ERROR);
+    }
+
+    const assertCanAttach = (): OpContext => {
+      const member = getTeamMemberByUserId(ctx.db, grant.userSourceId);
+      if (!member || INACTIVE_STATUSES.has(member.status)) {
+        throw new OpError(
+          403,
+          member ? `This account is ${member.status.toLowerCase()}.` : "Access denied",
+        );
+      }
+      const perm = checkApiEndpointPermission(
+        "POST",
+        `/api/expenses/${encodeURIComponent(grant.expenseSourceId)}`,
+        member.permissions,
+      );
+      if (!perm.allowed) throw new OpError(403, perm.reason || "Access denied for your role");
+      const memberCtx: OpContext = {
+        ...ctx,
+        session: {
+          userSourceId: member.userSourceId,
+          member,
+          token: "",
+        },
+      };
+      if (
+        !linksAllowed(
+          memberCtx,
+          [{ entityType: "expense", entitySourceId: grant.expenseSourceId }],
+          "write",
+        ) ||
+        !activeExpenseExists(ctx.sqlite, grant.expenseSourceId)
+      ) {
+        throw new OpError(404, "expense not found");
+      }
+      if (!grant.replace && hasExpenseAttachment(ctx.sqlite, grant.expenseSourceId))
+        throw new OpError(409, RECEIPT_EXISTS_ERROR);
+      return memberCtx;
+    };
+
+    const memberCtx = assertCanAttach();
+    const file = await storeUpload(
+      memberCtx,
+      {
+        filename: input.filename,
+        bytes: input.bytes,
+        entityType: "expense",
+        entitySourceId: grant.expenseSourceId,
+        relation: "receipt",
+      },
+      {},
+      {
+        beforeLink: () => {
+          assertCanAttach();
+        },
+      },
+    );
+    ctx.services.recordEvent("files.upload", "mcp-upload", {
+      userSourceId: grant.userSourceId,
+      fileSourceId: file.sourceId,
+      entityType: "expense",
+      entitySourceId: grant.expenseSourceId,
+    });
+    ctx.setStatus(201);
+    return {
+      ok: true as const,
+      data: {
+        sourceId: file.sourceId,
+        originalFilename: file.originalFilename,
+        mediaType: file.mediaType,
+        byteLength: file.byteLength,
+        expenseSourceId: grant.expenseSourceId,
+      },
+    };
+  },
+});
 
 export const FileRefInput = z.object({ sourceId: PathId });
 

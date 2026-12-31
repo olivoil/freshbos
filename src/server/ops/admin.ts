@@ -135,6 +135,7 @@ export const BACKUP_EXCLUDED_TABLES: ReadonlySet<string> = new Set([
   "auth_session",
   "auth_verification",
   "auth_tokens",
+  "mcp_upload_tokens",
   "freshbooks_oauth_states",
   ...CLIENT_PORTAL_TABLES,
   ...OAUTH_TABLES,

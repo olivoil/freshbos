@@ -38,6 +38,12 @@ export const SESSION_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const SESSION_REFRESH_THRESHOLD_MS = 7 * 24 * 60 * 60 * 1000;
 export const RESET_TOKEN_TTL_MS = 30 * 60 * 1000;
 export const INVITE_TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const MCP_UPLOAD_TOKEN_TTL_MS = 15 * 60 * 1000;
+
+/** Shared per-IP failed-credential bucket for /api/* bearer tokens and invalid MCP upload tokens. */
+export const API_FAILED_AUTH_IP_PREFIX = "api-failed-bearer-ip:";
+export const API_FAILED_AUTH_LIMIT = 30;
+export const API_FAILED_AUTH_WINDOW_MS = 60 * 1000;
 
 const AUTH_DDL = [
   `CREATE TABLE IF NOT EXISTS auth_credentials (
@@ -117,6 +123,17 @@ const AUTH_DDL = [
     count INTEGER NOT NULL,
     reset_at INTEGER NOT NULL
   )`,
+  // Short-lived single-use upload links minted by MCP create_expense_receipt_upload (hash only).
+  `CREATE TABLE IF NOT EXISTS mcp_upload_tokens (
+    token_hash TEXT PRIMARY KEY,
+    user_source_id TEXT NOT NULL,
+    expense_source_id TEXT NOT NULL,
+    replace_existing INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used_at TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS mcp_upload_tokens_expires_idx ON mcp_upload_tokens(expires_at)`,
 ];
 
 export function ensureAuthTables(sqlite: SqlLike): void {
@@ -554,7 +571,11 @@ export function revokeUserSessions(
  * the previous version left them, for a rollback (src/server/directory/identity.ts).
  */
 export function purgeExpiredAuthRows(sqlite: SqlLike): void {
+  const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
   sqlite.prepare("DELETE FROM auth_rate_limits WHERE reset_at <= ?").run(Date.now());
+  sqlite
+    .prepare("DELETE FROM mcp_upload_tokens WHERE expires_at < ? OR used_at IS NOT NULL")
+    .run(cutoff);
   purgeExpiredClientPortalRows(sqlite);
 }
 
@@ -712,6 +733,73 @@ export function peekUserToken(
     | undefined;
   if (!row || row.used_at || Date.parse(row.expires_at) <= Date.now()) return null;
   return { userSourceId: row.user_source_id, purpose: row.purpose };
+}
+
+// ---------------------------------------------------------------------------
+// Single-use MCP receipt upload tokens
+// ---------------------------------------------------------------------------
+
+export type McpUploadTokenGrant = {
+  userSourceId: string;
+  expenseSourceId: string;
+  replace: boolean;
+  expiresAt: string;
+};
+
+/** Creates a short-lived, single-use receipt upload token; only its SHA-256 hash is stored. */
+export function createMcpUploadToken(
+  sqlite: SqlLike,
+  input: { userSourceId: string; expenseSourceId: string; replace: boolean },
+  ttlMs: number = MCP_UPLOAD_TOKEN_TTL_MS,
+): { token: string; expiresAt: Date } {
+  const token = randomToken(32);
+  const expiresAt = new Date(Date.now() + ttlMs);
+  sqlite
+    .prepare(
+      `INSERT INTO mcp_upload_tokens
+        (token_hash, user_source_id, expense_source_id, replace_existing, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      sha256Hex(token),
+      input.userSourceId,
+      input.expenseSourceId,
+      input.replace ? 1 : 0,
+      nowIso(),
+      expiresAt.toISOString(),
+    );
+  return { token, expiresAt };
+}
+
+/**
+ * Atomically claims a single-use MCP receipt upload token. Returns the bound grant, or null if
+ * the token is unknown, already used, or expired.
+ */
+export function consumeMcpUploadToken(sqlite: SqlLike, token: string): McpUploadTokenGrant | null {
+  if (!token || token.length < 20 || token.length > 200) return null;
+  const now = nowIso();
+  const row = sqlite
+    .prepare(
+      `UPDATE mcp_upload_tokens
+       SET used_at = ?
+       WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?
+       RETURNING user_source_id, expense_source_id, replace_existing, expires_at`,
+    )
+    .get(now, sha256Hex(token), now) as
+    | {
+        user_source_id: string;
+        expense_source_id: string;
+        replace_existing: number;
+        expires_at: string;
+      }
+    | undefined;
+  if (!row) return null;
+  return {
+    userSourceId: row.user_source_id,
+    expenseSourceId: row.expense_source_id,
+    replace: Boolean(row.replace_existing),
+    expiresAt: row.expires_at,
+  };
 }
 
 export function deleteUserAuthData(sqlite: SqlLike, userSourceId: string): void {

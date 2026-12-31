@@ -14,7 +14,14 @@ import {
   parseSessionTokenFromHeaders,
   touchLastLogin,
 } from "../services/auth-service";
-import { SESSION_COOKIE_NAME, SESSION_TTL_MS, durableRateLimit } from "../services/auth-store";
+import {
+  API_FAILED_AUTH_IP_PREFIX,
+  API_FAILED_AUTH_LIMIT,
+  API_FAILED_AUTH_WINDOW_MS,
+  SESSION_COOKIE_NAME,
+  SESSION_TTL_MS,
+  durableRateLimit,
+} from "../services/auth-store";
 import { rememberRequestOrigin } from "../services/document-assets";
 import type { Principal } from "../directory/service";
 import { isMcpPath } from "../auth/mcp-http";
@@ -37,8 +44,8 @@ const INACTIVE_STATUSES = new Set(["Suspended", "Archived", "Deleted"]);
  * `Retry-After` instead of 401. Kept in the database, so restarting the Durable Object doesn't
  * reset it.
  */
-export const MCP_UNAUTHENTICATED_LIMIT = 30;
-export const MCP_UNAUTHENTICATED_WINDOW_MS = 60 * 1000;
+export const MCP_UNAUTHENTICATED_LIMIT = API_FAILED_AUTH_LIMIT;
+export const MCP_UNAUTHENTICATED_WINDOW_MS = API_FAILED_AUTH_WINDOW_MS;
 
 export type ExecuteDeps = {
   services: AppServices;
@@ -172,7 +179,7 @@ export async function executeOp(
           return null;
         const limit = durableRateLimit(
           services.sqlite,
-          `api-failed-bearer-ip:${rateLimitIp(meta.clientIp)}`,
+          `${API_FAILED_AUTH_IP_PREFIX}${rateLimitIp(meta.clientIp)}`,
           MCP_UNAUTHENTICATED_LIMIT,
           MCP_UNAUTHENTICATED_WINDOW_MS,
         );

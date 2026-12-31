@@ -11,6 +11,7 @@ import { APP_NAME } from "../../shared/app-info";
 import * as agreementOps from "../ops/agreements";
 import * as business from "../ops/business";
 import * as expenses from "../ops/domain-expenses";
+import * as files from "../ops/domain-files";
 import * as reporting from "../ops/domain-reporting";
 import * as reconciliation from "../ops/domain-reconciliation";
 import { RECORD_MATCH_TYPES } from "../services/reconciliation-service";
@@ -977,6 +978,40 @@ const TOOLS: ToolDef[] = [
         sourceId: requireString(args, "sourceId"),
         body: requireBody(args),
       }),
+  },
+  {
+    name: "create_expense_receipt_upload",
+    description:
+      "Mint a short-lived, single-use HTTP upload URL to attach a receipt file (PDF, PNG, JPEG, GIF, WebP, HEIC/HEIF; max 10 MB) to an existing expense. Upload the local file directly with a normal multipart HTTP POST (e.g. curl -F file=@receipt.pdf <uploadUrl>) — never paste or base64-encode file contents into a tool call. Refuses to overwrite an existing receipt unless replace is true.",
+    readOnly: false,
+    inputSchema: {
+      type: "object",
+      properties: {
+        expenseSourceId: {
+          type: "string",
+          description: "Expense sourceId to attach the receipt to",
+        },
+        replace: {
+          type: "boolean",
+          description:
+            "Whether to replace an existing receipt on the expense (default false; refuses when a receipt is already attached)",
+        },
+      },
+      required: ["expenseSourceId"],
+    },
+    staticPermission: { method: "POST", pathname: "/api/expenses" },
+    permission: (args) => ({
+      method: "POST",
+      pathname: `/api/expenses/${segment(args.expenseSourceId)}`,
+    }),
+    execute: (ctx, args) => {
+      if (args.replace !== undefined && typeof args.replace !== "boolean")
+        throw new OpError(400, "replace must be a boolean");
+      return runOp(ctx, files.createExpenseReceiptUpload, {
+        expenseSourceId: requireString(args, "expenseSourceId"),
+        replace: args.replace ?? false,
+      });
+    },
   },
   {
     name: "find_duplicate_expenses",

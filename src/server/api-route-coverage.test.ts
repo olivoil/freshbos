@@ -56,6 +56,9 @@ const PUBLIC_ROUTES: Record<string, string> = {
   "demo/end": "public demo: ends the demo the session cookie names",
   "demo/status": "public demo: what the landing page shows",
   health: "liveness probe",
+  "mcp/uploads/$token": "single-use MCP receipt upload token is the credential",
+  "mcp/$businessId/uploads/$token":
+    "single-use MCP receipt upload token of a business other than #1 is the credential",
   "portal/agreements": "client portal session (its own auth)",
   "portal/agreements/$sourceId": "client portal session (its own auth)",
   "portal/agreements/$sourceId/decline": "client portal session (its own auth)",

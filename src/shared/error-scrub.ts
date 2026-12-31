@@ -74,6 +74,7 @@ function isTokenPathSegment(segments: readonly string[], index: number): boolean
   const prev2 = segments[index - 2]?.toLowerCase() ?? "";
   const prev3 = segments[index - 3]?.toLowerCase() ?? "";
   if (prev === "sign" || prev === "c" || prev === "checkout") return true;
+  if (prev === "uploads" && (prev2 === "mcp" || prev3 === "mcp")) return true;
   if (prev2 === "view" && (prev === "invoice" || prev === "estimate")) return true;
   if (
     prev3 === "api" &&
