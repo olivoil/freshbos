@@ -66,7 +66,7 @@ Sign-in for MCP clients uses [Better Auth](https://www.better-auth.com)'s OAuth 
 
 ### Limits
 
-- Request bodies are limited to 1 MiB of JSON. Authenticated `attach_expense_receipt` calls (or a batch that includes one, with the remaining non-receipt messages in the batch still within 1 MiB as normalized JSON) may send up to the 10 MB receipt upload limit (~14 MiB of base64-encoded JSON); unauthenticated or rate-limited requests are rejected before reading past 1 MiB.
+- Request bodies are limited to 1 MiB of JSON. Authenticated `attach_expense_receipt` calls (or a batch that includes one, with the remaining non-receipt messages in the batch still within 1 MiB as normalized JSON) may send up to the 10 MB receipt upload limit (~14 MiB of base64-encoded JSON); unauthenticated requests, and members who have already exhausted their rate limit, are rejected before reading past 1 MiB.
 - A JSON-RPC batch holds at most 20 messages; a larger one gets a JSON-RPC `Invalid Request` error (-32600) and none of it runs. Current MCP clients send one message per request.
 - Each member can send 120 messages a minute to `/api/mcp`, across all their tokens and connected apps (each message of a batch counts). Past that, requests get `429` with a `Retry-After` header.
 - Requests with no token or a bad one are limited per IP address: after 30 in a minute, the next ones from that address get `429` with a `Retry-After` header instead of `401`. Only failed requests count, so a member's own traffic never uses this up, and a valid token still works from that address. For a limit enforced before requests reach the Worker, add a Cloudflare rate-limiting rule: see [Rate-limit `/api/mcp` at Cloudflare](deploy-cloudflare.md#optional-rate-limit-apimcp-at-cloudflare).
