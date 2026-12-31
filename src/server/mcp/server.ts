@@ -4,7 +4,10 @@
  * Runs inside `FreshbosDatabaseDO` via `ops["mcp.handle"]`, so auth, RBAC, read-only token
  * enforcement and the underlying BosBooks ops all execute in a single Workers RPC round trip.
  */
+import { eq } from "drizzle-orm";
 import { APP_VERSION } from "../../shared/version";
+import { invalidDateMessage, isRealIsoDate } from "../../shared/iso-date";
+import { invoices } from "../../db/schema";
 import { camelCaseKeys } from "./camel-case";
 import { ZodError } from "zod";
 import { APP_NAME } from "../../shared/app-info";
@@ -15,6 +18,7 @@ import * as reporting from "../ops/domain-reporting";
 import * as reconciliation from "../ops/domain-reconciliation";
 import { RECORD_MATCH_TYPES } from "../services/reconciliation-service";
 import * as resources from "../ops/domain-resources";
+import { isRetainerTime, lockedRetainerExcessInvoice } from "../repositories/retainer-usage";
 import { errorToResult } from "../ops/execute";
 import { OpError } from "../ops/types";
 import type { OpContext, OpDefinition } from "../ops/types";
@@ -194,6 +198,275 @@ function requireBody(args: Record<string, unknown>, key = "data"): Record<string
   const v = args[key];
   if (!isObject(v)) throw new Error(`${key} must be a JSON object`);
   return v;
+}
+
+const UPDATE_TIME_ENTRY_DATA_PROPERTIES = {
+  projectSourceId: {
+    type: ["string", "null"],
+    description: "Project sourceId (or null to remove from project)",
+  },
+  clientSourceId: {
+    type: ["string", "null"],
+    description:
+      "Client sourceId (or null to clear; time on a client's project always keeps the project's client)",
+  },
+  serviceSourceId: {
+    type: ["string", "null"],
+    description: "Service sourceId (or null to clear)",
+  },
+  taskSourceId: {
+    type: ["string", "null"],
+    description: "Task sourceId (or null to clear)",
+  },
+  date: {
+    type: "string",
+    description:
+      "Entry date (YYYY-MM-DD; keeps the existing time of day, or pairs with startTime/endTime)",
+  },
+  startedAt: {
+    type: "string",
+    description:
+      "Start date (YYYY-MM-DD) or ISO timestamp (do not combine with date or startTime/endTime)",
+  },
+  startTime: {
+    type: "string",
+    description: "Start clock time (e.g. 09:00), paired with endTime",
+  },
+  endTime: {
+    type: "string",
+    description: "End clock time (e.g. 17:30), paired with startTime",
+  },
+  duration: {
+    type: "integer",
+    minimum: 0,
+    description: "Duration in whole seconds (saved to the nearest minute)",
+  },
+  hours: {
+    type: "number",
+    minimum: 0,
+    description: "Duration in hours (alternative to duration or startTime/endTime)",
+  },
+  note: {
+    type: "string",
+    description: "Work description / note",
+  },
+  billable: {
+    type: "boolean",
+    description: "Whether the entry is billable",
+  },
+  identitySourceId: {
+    type: "string",
+    description: "Team member userSourceId (owners, admins and managers only)",
+  },
+  applyToRetainer: {
+    type: "boolean",
+    description: "Whether to apply billable time to an active retainer",
+  },
+} as const;
+
+const UPDATE_TIME_ENTRY_ALLOWED_KEYS = new Set(Object.keys(UPDATE_TIME_ENTRY_DATA_PROPERTIES));
+
+const UPDATE_TIME_ENTRY_NULLABLE_IDS = [
+  "projectSourceId",
+  "clientSourceId",
+  "serviceSourceId",
+  "taskSourceId",
+] as const;
+
+const UPDATE_TIME_ENTRY_RETAINER_LOCKED_KEYS = new Set([
+  "projectSourceId",
+  "clientSourceId",
+  "date",
+  "startedAt",
+  "startTime",
+  "endTime",
+  "duration",
+  "billable",
+  "applyToRetainer",
+]);
+
+function parseUpdateTimeEntryArgs(args: Record<string, unknown>): {
+  sourceId: string;
+  body: Record<string, unknown>;
+} {
+  const rawSourceId = args.sourceId;
+  if (typeof rawSourceId !== "string" || !rawSourceId.trim()) {
+    throw new OpError(400, "sourceId is required");
+  }
+  const sourceId = rawSourceId.trim();
+
+  const rawData = args.data;
+  if (!isObject(rawData)) {
+    throw new OpError(400, "data must be a JSON object");
+  }
+
+  const unknownKeys = Object.keys(rawData).filter((k) => !UPDATE_TIME_ENTRY_ALLOWED_KEYS.has(k));
+  if (unknownKeys.length > 0) {
+    throw new OpError(400, `Unsupported field(s) in data: ${unknownKeys.join(", ")}`);
+  }
+
+  const body: Record<string, unknown> = {};
+
+  for (const key of UPDATE_TIME_ENTRY_NULLABLE_IDS) {
+    if (rawData[key] === undefined) continue;
+    const val = rawData[key];
+    if (val === null) {
+      body[key] = null;
+    } else if (typeof val === "string" && val.trim() !== "") {
+      body[key] = val.trim();
+    } else {
+      throw new OpError(400, `${key} must be a non-empty string or null`);
+    }
+  }
+
+  if (rawData.date !== undefined) {
+    const val = rawData.date;
+    if (typeof val !== "string" || !val.trim()) {
+      throw new OpError(400, "date must be YYYY-MM-DD (use startedAt for a full timestamp)");
+    }
+    const trimmed = val.trim();
+    if (!isRealIsoDate(trimmed)) {
+      throw new OpError(
+        400,
+        /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
+          ? invalidDateMessage(trimmed)
+          : "date must be YYYY-MM-DD (use startedAt for a full timestamp)",
+      );
+    }
+    body.date = trimmed;
+  }
+
+  for (const key of ["startedAt", "startTime", "endTime", "identitySourceId"] as const) {
+    if (rawData[key] === undefined) continue;
+    const val = rawData[key];
+    if (typeof val !== "string" || !val.trim()) {
+      throw new OpError(400, `${key} must be a non-empty string`);
+    }
+    body[key] = val.trim();
+  }
+
+  if (rawData.note !== undefined) {
+    if (typeof rawData.note !== "string") {
+      throw new OpError(400, "note must be a string");
+    }
+    body.note = rawData.note;
+  }
+
+  for (const key of ["billable", "applyToRetainer"] as const) {
+    if (rawData[key] === undefined) continue;
+    if (typeof rawData[key] !== "boolean") {
+      throw new OpError(400, `${key} must be a boolean`);
+    }
+    body[key] = rawData[key];
+  }
+
+  const hasDuration = rawData.duration !== undefined;
+  const hasHours = rawData.hours !== undefined;
+  const hasStartTime = rawData.startTime !== undefined;
+  const hasEndTime = rawData.endTime !== undefined;
+  if (hasStartTime !== hasEndTime) {
+    throw new OpError(400, "startTime and endTime must both be provided together");
+  }
+  const hasSpan = hasStartTime && hasEndTime;
+  if (Number(hasDuration) + Number(hasHours) + Number(hasSpan) > 1) {
+    throw new OpError(400, "Specify only one of duration, hours, or startTime/endTime");
+  }
+  if (hasSpan && rawData.startedAt !== undefined) {
+    throw new OpError(400, "Use date (YYYY-MM-DD), not startedAt, with startTime and endTime");
+  }
+  if (rawData.date !== undefined && rawData.startedAt !== undefined) {
+    throw new OpError(400, "Specify either date or startedAt, not both");
+  }
+
+  if (hasDuration) {
+    const d = rawData.duration;
+    if (typeof d !== "number" || !Number.isInteger(d) || d < 0) {
+      throw new OpError(400, "duration must be a non-negative integer number of seconds");
+    }
+    body.duration = d;
+  } else if (hasHours) {
+    const h = rawData.hours;
+    if (typeof h !== "number" || !Number.isFinite(h) || h < 0) {
+      throw new OpError(400, "hours must be a non-negative number");
+    }
+    body.duration = Math.round(h * 3600);
+  }
+
+  if (Object.keys(body).length === 0) {
+    throw new OpError(400, "Provide at least one field to update");
+  }
+
+  return { sourceId, body };
+}
+
+async function assertTimeEntryEditableForMcp(
+  ctx: OpContext,
+  sourceId: string,
+  body: Record<string, unknown>,
+): Promise<void> {
+  // Reuse resources.get so existence (404) and row-level visibility (assertVisible) run first,
+  // avoiding leaking lock/billing status for out-of-scope entries.
+  const res = await runOp(ctx, resources.get, { resource: "timeEntries", sourceId });
+  const existing = res.data as Record<string, unknown>;
+  const retainerTime = isRetainerTime(existing);
+
+  if (retainerTime) {
+    const excessInvoiceId = lockedRetainerExcessInvoice(ctx.db, existing);
+    if (excessInvoiceId) {
+      const blocked = Object.keys(body).filter((k) =>
+        UPDATE_TIME_ENTRY_RETAINER_LOCKED_KEYS.has(k),
+      );
+      if (blocked.length > 0) {
+        const inv = ctx.db
+          .select({ invoiceNumber: invoices.invoiceNumber })
+          .from(invoices)
+          .where(eq(invoices.sourceId, excessInvoiceId))
+          .get();
+        const label = inv?.invoiceNumber || excessInvoiceId;
+        throw new OpError(
+          409,
+          `This time's retainer period has its excess hours billed on invoice ${label}, so ${blocked.join(", ")} can't change. Delete that invoice first.`,
+        );
+      }
+    }
+    return;
+  }
+
+  if (existing.billed) {
+    const invoiceId =
+      typeof existing.invoiceSourceId === "string" && existing.invoiceSourceId
+        ? existing.invoiceSourceId
+        : null;
+    const inv = invoiceId
+      ? ctx.db
+          .select({
+            invoiceNumber: invoices.invoiceNumber,
+            visibilityState: invoices.visibilityState,
+          })
+          .from(invoices)
+          .where(eq(invoices.sourceId, invoiceId))
+          .get()
+      : undefined;
+    const liveInvoice = Boolean(inv && Number(inv.visibilityState ?? 0) !== 1);
+
+    if (liveInvoice) {
+      const blocked = Object.keys(body).filter((k) => k !== "note" && k !== "serviceSourceId");
+      if (blocked.length > 0) {
+        const label = inv?.invoiceNumber || invoiceId;
+        throw new OpError(
+          409,
+          `This time is billed on invoice ${label}, so only note and serviceSourceId can change (cannot change ${blocked.join(", ")}). Remove it from the invoice (or delete the invoice) first.`,
+        );
+      }
+      return;
+    }
+
+    // Matches the web UI: manually billed entries cannot be edited until marked unbilled.
+    throw new OpError(
+      409,
+      "This time is marked billed, so it can't be edited. Mark it unbilled first.",
+    );
+  }
 }
 
 function listArgs(resource: string, args: Record<string, unknown>) {
@@ -1217,6 +1490,41 @@ const TOOLS: ToolDef[] = [
     permission: () => ({ method: "POST", pathname: "/api/resources/timeEntries" }),
     execute: (ctx, args) =>
       runOp(ctx, resources.create, { resource: "timeEntries", body: requireBody(args) }),
+  },
+  {
+    name: "update_time_entry",
+    description:
+      "Update an existing time tracking entry by sourceId. Only fields included in data are changed; unknown fields are rejected. Pass null to clear projectSourceId, clientSourceId, serviceSourceId, or taskSourceId. Time on a project follows that project's client and billing rate. Entries billed on an invoice only allow editing note and serviceSourceId; entries manually marked billed cannot be edited until marked unbilled; entries in a retainer period whose excess hours are invoiced lock projectSourceId, clientSourceId, date/time, duration/hours, billable, and applyToRetainer.",
+    readOnly: false,
+    inputSchema: {
+      type: "object",
+      properties: {
+        sourceId: { type: "string", description: "Time entry sourceId" },
+        data: {
+          type: "object",
+          minProperties: 1,
+          additionalProperties: false,
+          description:
+            "Time entry fields to update (omitted fields stay unchanged; unsupported fields are rejected). Pass null to clear projectSourceId, clientSourceId, serviceSourceId or taskSourceId. Specify at most one of duration (non-negative integer seconds, saved to the nearest minute), hours (non-negative number), or startTime+endTime (optionally with date YYYY-MM-DD).",
+          properties: UPDATE_TIME_ENTRY_DATA_PROPERTIES,
+        },
+      },
+      required: ["sourceId", "data"],
+    },
+    staticPermission: { method: "PUT", pathname: "/api/resources/timeEntries" },
+    permission: (args) => ({
+      method: "PUT",
+      pathname: `/api/resources/timeEntries/${segment(args.sourceId)}`,
+    }),
+    execute: async (ctx, args) => {
+      const { sourceId, body } = parseUpdateTimeEntryArgs(args);
+      await assertTimeEntryEditableForMcp(ctx, sourceId, body);
+      return runOp(ctx, resources.update, {
+        resource: "timeEntries",
+        sourceId,
+        body,
+      });
+    },
   },
 
   {

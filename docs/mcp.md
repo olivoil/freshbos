@@ -188,7 +188,9 @@ to release the match.
 
 ### Projects & Time Tracking
 
-- `list_projects`, `create_project`, `list_time_entries`, `create_time_entry`
+- `list_projects`, `create_project`, `list_time_entries`, `create_time_entry`, `update_time_entry`, `generate_invoice_from_time`
+
+`update_time_entry` applies partial updates (omitted fields stay unchanged; pass `null` to clear `projectSourceId`, `clientSourceId`, `serviceSourceId`, or `taskSourceId`). Time on a project follows that project's client and billing rate. Entries billed on an invoice only allow editing `note` and `serviceSourceId`, entries manually marked billed cannot be edited until marked unbilled, and entries in a retainer period with invoiced excess hours lock billing fields.
 
 ### Generic Resources
 
