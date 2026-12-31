@@ -292,7 +292,27 @@ describe("MCP attach_expense_receipt", () => {
     expect(app.storage.objects.size).toBe(1);
   });
 
-  it("revalidates that the expense still exists before linking and cleans up the upload if deleted mid-flight", async () => {
+  it("refuses to attach a receipt to an already soft-deleted expense", async () => {
+    const app = await setupOwner();
+    const { token } = (await app.request("POST", "/api/auth/tokens", { name: "Full Access" })).json;
+    const expenseId = await createExpense(app, token);
+
+    const del = await app.request("DELETE", `/api/expenses/${encodeURIComponent(expenseId)}`);
+    expect(del.status).toBe(200);
+
+    const res = await call(app, token, "attach_expense_receipt", {
+      expenseSourceId: expenseId,
+      filename: "deleted.pdf",
+      content: b64(pdf("deleted")),
+    });
+    expect(res.json.result.isError).toBe(true);
+    expect(res.json.result.content[0].text).toMatch(/expense not found/);
+    expect(app.sqlite.prepare("SELECT source_id FROM files").all()).toEqual([]);
+    expect(app.sqlite.prepare("SELECT source_id FROM expense_attachments").all()).toEqual([]);
+    expect(app.storage.objects.size).toBe(0);
+  });
+
+  it("revalidates that the expense is not soft-deleted before linking and cleans up the upload if deleted mid-flight", async () => {
     const app = await setupOwner();
     const { token } = (await app.request("POST", "/api/auth/tokens", { name: "Full Access" })).json;
     const expenseId = await createExpense(app, token);
@@ -318,8 +338,9 @@ describe("MCP attach_expense_receipt", () => {
       content: b64(pdf("in-flight")),
     });
     await started;
-    // Remove the expense while storage.put is in flight.
-    app.sqlite.prepare("DELETE FROM expenses WHERE source_id = ?").run(expenseId);
+    // Soft-delete the expense through the real API while storage.put is in flight.
+    const del = await app.request("DELETE", `/api/expenses/${encodeURIComponent(expenseId)}`);
+    expect(del.status).toBe(200);
     releasePut();
 
     const res = await pending;
@@ -330,53 +351,129 @@ describe("MCP attach_expense_receipt", () => {
     expect(app.storage.objects.size).toBe(0);
   });
 
-  it("rejects disallowed type, file over 10 MB, invalid base64, non-boolean replace, and missing expense", async () => {
+  it("revalidates write scope before linking and cleans up if the expense moves to an out-of-scope client mid-flight", async () => {
+    const app = await setupOwner();
+    const ownerCookie = app.getCookie();
+    const { token: ownerToken } = (
+      await app.request("POST", "/api/auth/tokens", { name: "Full Access" })
+    ).json;
+
+    const clientA = (
+      await app.request("POST", "/api/resources/clients", {
+        organization: "Acme Visible",
+        email: "visible@example.com",
+      })
+    ).json.data.sourceId as string;
+    const clientB = (
+      await app.request("POST", "/api/resources/clients", {
+        organization: "Globex Hidden",
+        email: "hidden@example.com",
+      })
+    ).json.data.sourceId as string;
+    const expenseId = await createExpense(app, ownerToken, { clientSourceId: clientA });
+
+    const restrictedAdminToken = await inviteAndMintToken(app, ownerCookie, {
+      firstName: "Alex",
+      lastName: "Scoped",
+      email: "alex@example.com",
+      role: "admin",
+      clientAccess: { mode: "specific", clientIds: [clientA] },
+    });
+
+    const origPut = app.storage.put.bind(app.storage);
+    let releasePut!: () => void;
+    let putStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      putStarted = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      releasePut = resolve;
+    });
+    app.storage.put = async (key, bytes, contentType) => {
+      putStarted();
+      await gate;
+      await origPut(key, bytes, contentType);
+    };
+
+    const pending = call(app, restrictedAdminToken, "attach_expense_receipt", {
+      expenseSourceId: expenseId,
+      filename: "reassigned.pdf",
+      content: b64(pdf("reassigned")),
+    });
+    await started;
+    // Owner reassigns the expense to Client B (out of scope for the admin) mid-upload.
+    app.setCookie(ownerCookie);
+    const moved = await app.request("PUT", `/api/expenses/${encodeURIComponent(expenseId)}`, {
+      clientSourceId: clientB,
+    });
+    expect(moved.status).toBe(200);
+    releasePut();
+
+    const res = await pending;
+    expect(res.json.result.isError).toBe(true);
+    expect(res.json.result.content[0].text).toMatch(/expense not found/);
+    expect(app.sqlite.prepare("SELECT source_id FROM files").all()).toEqual([]);
+    expect(app.sqlite.prepare("SELECT source_id FROM expense_attachments").all()).toEqual([]);
+    expect(app.storage.objects.size).toBe(0);
+  });
+
+  it.each([
+    [
+      "a disallowed file type",
+      (expenseId: string) => ({
+        expenseSourceId: expenseId,
+        filename: "notes.txt",
+        content: b64(new TextEncoder().encode("not a receipt")),
+      }),
+      /PDF|PNG|type/i,
+    ],
+    [
+      "a file over 10 MB",
+      (expenseId: string) => ({
+        expenseSourceId: expenseId,
+        filename: "huge.pdf",
+        content: b64(pdf("huge", 10 * 1024 * 1024 + 1)),
+      }),
+      /too large/i,
+    ],
+    [
+      "invalid base64 content",
+      (expenseId: string) => ({
+        expenseSourceId: expenseId,
+        filename: "receipt.pdf",
+        content: "%%%not-base64%%%",
+      }),
+      /valid base64/i,
+    ],
+    [
+      "a non-boolean replace flag",
+      (expenseId: string) => ({
+        expenseSourceId: expenseId,
+        filename: "receipt.pdf",
+        content: b64(pdf("bad-replace")),
+        replace: "true",
+      }),
+      /replace must be a boolean/,
+    ],
+    [
+      "a missing expense",
+      () => ({
+        expenseSourceId: "missing-expense",
+        filename: "receipt.pdf",
+        content: b64(pdf("missing")),
+      }),
+      /expense not found/,
+    ],
+  ])("rejects %s", async (_label, buildArgs, expectedError) => {
     const app = await setupOwner();
     const { token } = (await app.request("POST", "/api/auth/tokens", { name: "Full Access" })).json;
     const expenseId = await createExpense(app, token);
 
-    const badType = await call(app, token, "attach_expense_receipt", {
-      expenseSourceId: expenseId,
-      filename: "notes.txt",
-      content: b64(new TextEncoder().encode("not a receipt")),
-    });
-    expect(badType.json.result.isError).toBe(true);
-    expect(badType.json.result.content[0].text).toMatch(/PDF|PNG|type/i);
-
-    const tooBig = await call(app, token, "attach_expense_receipt", {
-      expenseSourceId: expenseId,
-      filename: "huge.pdf",
-      content: b64(pdf("huge", 10 * 1024 * 1024 + 1)),
-    });
-    expect(tooBig.status).toBe(200);
-    expect(tooBig.json.result.isError).toBe(true);
-    expect(tooBig.json.result.content[0].text).toMatch(/too large/i);
-
-    const bad64 = await call(app, token, "attach_expense_receipt", {
-      expenseSourceId: expenseId,
-      filename: "receipt.pdf",
-      content: "%%%not-base64%%%",
-    });
-    expect(bad64.json.result.isError).toBe(true);
-    expect(bad64.json.result.content[0].text).toMatch(/valid base64/i);
-
-    const badReplace = await call(app, token, "attach_expense_receipt", {
-      expenseSourceId: expenseId,
-      filename: "receipt.pdf",
-      content: b64(pdf("bad-replace")),
-      replace: "true",
-    });
-    expect(badReplace.json.result.isError).toBe(true);
-    expect(badReplace.json.result.content[0].text).toContain("replace must be a boolean");
-    expect(badReplace.json.result.content[0].text).not.toMatch(/Internal server error/i);
-
-    const missing = await call(app, token, "attach_expense_receipt", {
-      expenseSourceId: "missing-expense",
-      filename: "receipt.pdf",
-      content: b64(pdf("missing")),
-    });
-    expect(missing.json.result.isError).toBe(true);
-    expect(missing.json.result.content[0].text).toMatch(/expense not found/);
+    const res = await call(app, token, "attach_expense_receipt", buildArgs(expenseId));
+    expect(res.status).toBe(200);
+    expect(res.json.result.isError).toBe(true);
+    expect(res.json.result.content[0].text).toMatch(expectedError);
+    expect(res.json.result.content[0].text).not.toMatch(/Internal server error/i);
     expect(receipts(app, expenseId)).toEqual([]);
   });
 

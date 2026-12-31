@@ -399,30 +399,19 @@ describe("MCP HTTP transport (/api/mcp)", () => {
     );
   });
 
-  it("enforces the 1 MiB limit on non-receipt requests and batches, while allowing large receipt calls and batches", async () => {
-    const app = await setupOwner();
-    const { token } = (await app.request("POST", "/api/auth/tokens", { name: "Full Access" })).json;
-    const expenseId = await createExpense(app, { Authorization: `Bearer ${token}` });
-
-    // Non-receipt single request > 1 MiB → 413.
-    const bigPing = await app.request(
-      "POST",
-      "/api/mcp",
-      {
+  it.each([
+    [
+      "a single non-receipt request over 1 MiB",
+      () => ({
         jsonrpc: "2.0",
         id: 1,
         method: "ping",
         params: { pad: "x".repeat(JSON_BODY_LIMIT + 1024) },
-      },
-      { Cookie: "", Authorization: `Bearer ${token}` },
-    );
-    expect(bigPing.status).toBe(413);
-
-    // Batch with no attach_expense_receipt > 1 MiB → 413.
-    const bigBatchNoReceipt = await app.request(
-      "POST",
-      "/api/mcp",
-      [
+      }),
+    ],
+    [
+      "a batch without attach_expense_receipt over 1 MiB",
+      () => [
         {
           jsonrpc: "2.0",
           id: 1,
@@ -430,15 +419,10 @@ describe("MCP HTTP transport (/api/mcp)", () => {
           params: { pad: "x".repeat(JSON_BODY_LIMIT + 1024) },
         },
       ],
-      { Cookie: "", Authorization: `Bearer ${token}` },
-    );
-    expect(bigBatchNoReceipt.status).toBe(413);
-
-    // Batch smuggling > 1 MiB in a non-receipt item alongside a tiny attach_expense_receipt → 413.
-    const smuggledBatch = await app.request(
-      "POST",
-      "/api/mcp",
-      [
+    ],
+    [
+      "a batch smuggling > 1 MiB in a non-receipt message alongside attach_expense_receipt",
+      (expenseId: string) => [
         {
           jsonrpc: "2.0",
           id: 1,
@@ -455,11 +439,24 @@ describe("MCP HTTP transport (/api/mcp)", () => {
           params: { pad: "x".repeat(JSON_BODY_LIMIT + 1024) },
         },
       ],
-      { Cookie: "", Authorization: `Bearer ${token}` },
-    );
-    expect(smuggledBatch.status).toBe(413);
+    ],
+  ])("returns 413 for %s", async (_label, buildBody) => {
+    const app = await setupOwner();
+    const { token } = (await app.request("POST", "/api/auth/tokens", { name: "Full Access" })).json;
+    const expenseId = await createExpense(app, { Authorization: `Bearer ${token}` });
 
-    // Batch with a small ping + > 1 MiB attach_expense_receipt → 200.
+    const res = await app.request("POST", "/api/mcp", buildBody(expenseId), {
+      Cookie: "",
+      Authorization: `Bearer ${token}`,
+    });
+    expect(res.status).toBe(413);
+  });
+
+  it("allows a > 1 MiB batch combining a small non-receipt message with attach_expense_receipt", async () => {
+    const app = await setupOwner();
+    const { token } = (await app.request("POST", "/api/auth/tokens", { name: "Full Access" })).json;
+    const expenseId = await createExpense(app, { Authorization: `Bearer ${token}` });
+
     const size = 1024 * 1024;
     const validBatch = await app.request(
       "POST",
@@ -487,8 +484,12 @@ describe("MCP HTTP transport (/api/mcp)", () => {
     expect(validBatch.json[0]).toEqual({ jsonrpc: "2.0", id: 1, result: {} });
     expect(validBatch.json[1].result.isError).toBeUndefined();
     expect(JSON.parse(validBatch.json[1].result.content[0].text).data.byteLength).toBe(size);
+  });
 
-    // Any body over UPLOAD_BODY_LIMIT → 413.
+  it("returns 413 for any request over UPLOAD_BODY_LIMIT", async () => {
+    const app = await setupOwner();
+    const { token } = (await app.request("POST", "/api/auth/tokens", { name: "Full Access" })).json;
+
     const overUpload = await app.app.request(`${ORIGIN}/api/mcp`, {
       method: "POST",
       headers: {

@@ -462,23 +462,37 @@ function hasExpenseAttachment(sqlite: OpContext["sqlite"], expenseSourceId: stri
   );
 }
 
+function activeExpenseExists(sqlite: OpContext["sqlite"], expenseSourceId: string): boolean {
+  return Boolean(
+    sqlite
+      .prepare(
+        "SELECT 1 FROM expenses WHERE source_id = ? AND COALESCE(visibility_state, 0) != 1 LIMIT 1",
+      )
+      .get(expenseSourceId),
+  );
+}
+
 /**
  * Attaches an uploaded file as an expense's receipt, through the same checks and storage as
- * POST /api/files/upload (entityType=expense, relation=receipt). Unlike that upload, an expense
- * that already has a receipt is refused unless replace is true; then the previous receipt is
- * detached, as the web upload does. Used by the MCP tool attach_expense_receipt.
+ * POST /api/files/upload (entityType=expense, relation=receipt). Unlike that upload, a deleted
+ * expense is refused and an expense that already has a receipt is refused unless replace is true;
+ * then the previous receipt is detached, as the web upload does. Used by the MCP tool
+ * attach_expense_receipt.
  */
 export const attachExpenseReceipt = defineOp({
   access: "session",
   input: AttachExpenseReceiptInput,
   run: async (ctx, input) => {
     const expenseSourceId = input.expenseSourceId;
-    if (!linksAllowed(ctx, [{ entityType: "expense", entitySourceId: expenseSourceId }], "write"))
-      throw new OpError(404, "expense not found");
-    if (!fileEntityExists(ctx.db, "expense", expenseSourceId))
-      throw new OpError(404, "expense not found");
-    if (!input.replace && hasExpenseAttachment(ctx.sqlite, expenseSourceId))
-      throw new OpError(409, RECEIPT_EXISTS_ERROR);
+    const assertCanAttach = () => {
+      if (!linksAllowed(ctx, [{ entityType: "expense", entitySourceId: expenseSourceId }], "write"))
+        throw new OpError(404, "expense not found");
+      if (!activeExpenseExists(ctx.sqlite, expenseSourceId))
+        throw new OpError(404, "expense not found");
+      if (!input.replace && hasExpenseAttachment(ctx.sqlite, expenseSourceId))
+        throw new OpError(409, RECEIPT_EXISTS_ERROR);
+    };
+    assertCanAttach();
 
     const decoded = decodeBase64Strict(stripDataUrlPrefix(input.content), {
       maxBytes: MAX_UPLOAD_BYTES,
@@ -499,7 +513,7 @@ export const attachExpenseReceipt = defineOp({
         relation: "receipt",
       },
       {},
-      { replaceExpenseReceipt: input.replace === true },
+      { beforeLink: assertCanAttach },
     );
     ctx.services.recordEvent("files.upload", "domain-api", {
       fileSourceId: file.sourceId,
@@ -530,10 +544,10 @@ export async function storeUpload(
   extraRaw: Record<string, unknown> = {},
   /**
    * `projectFile`: documents, spreadsheets, text and ZIP files are allowed too.
-   * `replaceExpenseReceipt`: when false, refuse (409) if a receipt appeared while the upload was
-   * in flight, cleaning up the stored file instead of detaching the winner.
+   * `beforeLink`: optional synchronous guard run immediately before linking; if it throws, the
+   * stored file row and blob are cleaned up before rethrowing.
    */
-  options: { projectFile?: boolean; replaceExpenseReceipt?: boolean } = {},
+  options: { projectFile?: boolean; beforeLink?: () => void } = {},
 ) {
   const { db } = ctx;
   const { bytes, entityType, entitySourceId } = input;
@@ -580,14 +594,13 @@ export async function storeUpload(
       await cleanupUploadedFile();
       throw new OpError(404, `${entityType} not found`);
     }
-    if (
-      entityType === "expense" &&
-      relation === "receipt" &&
-      options.replaceExpenseReceipt === false &&
-      hasExpenseAttachment(ctx.sqlite, entitySourceId)
-    ) {
-      await cleanupUploadedFile();
-      throw new OpError(409, RECEIPT_EXISTS_ERROR);
+    if (options.beforeLink) {
+      try {
+        options.beforeLink();
+      } catch (err) {
+        await cleanupUploadedFile();
+        throw err;
+      }
     }
     linkFileToEntity(db, { fileSourceId, entityType, entitySourceId, relation });
   }
