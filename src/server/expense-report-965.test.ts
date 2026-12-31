@@ -92,7 +92,7 @@ const lines = (r: ReturnType<typeof runReport>) =>
 
 describe("Expense Report (#965)", () => {
   it("groups by category by default, with links to the expense list per month", async () => {
-    await books();
+    const { supplies: suppliesCat } = await books();
     const r = runReport(app.db, "expense-report", range);
     expect(r.columns.map((c) => c.label)).toEqual(["Expense Category", "Mar", "Apr", "Total"]);
     expect(lines(r)).toEqual([
@@ -101,8 +101,9 @@ describe("Expense Report (#965)", () => {
     ]);
     const supplies = row(r, "Example Supplies")!;
     // Parent categories omit exact=1 so the expense list includes their sub-categories (#1009).
+    // The link names the category by id, not name (#1586).
     const q = (from: string, to: string) =>
-      `/expenses?category=Example+Supplies&from=${from}&to=${to}&currency=USD&archived=include`;
+      `/expenses?category=${suppliesCat.sourceId}&from=${from}&to=${to}&currency=USD&archived=include`;
     expect(supplies.href).toBe(q("2026-03-01", "2026-04-30"));
     expect(supplies.cellHrefs).toEqual([
       q("2026-03-01", "2026-03-31"),
@@ -365,21 +366,21 @@ describe("Expense Report (#965)", () => {
     // Parent row links omit exact=1 (so /expenses includes sub-categories); sub-categories keep exact=1.
     const travelRow = r.rows.find((x) => x.label === "Example Travel" && x.clickable)!;
     expect(travelRow.href).toBe(
-      "/expenses?category=Example+Travel&from=2026-03-01&to=2026-04-30&currency=USD&archived=include",
+      `/expenses?category=${travel.sourceId}&from=2026-03-01&to=2026-04-30&currency=USD&archived=include`,
     );
     expect(travelRow.cellHrefs).toEqual([
-      "/expenses?category=Example+Travel&from=2026-03-01&to=2026-03-31&currency=USD&archived=include",
-      "/expenses?category=Example+Travel&from=2026-04-01&to=2026-04-30&currency=USD&archived=include",
-      "/expenses?category=Example+Travel&from=2026-03-01&to=2026-04-30&currency=USD&archived=include",
+      `/expenses?category=${travel.sourceId}&from=2026-03-01&to=2026-03-31&currency=USD&archived=include`,
+      `/expenses?category=${travel.sourceId}&from=2026-04-01&to=2026-04-30&currency=USD&archived=include`,
+      `/expenses?category=${travel.sourceId}&from=2026-03-01&to=2026-04-30&currency=USD&archived=include`,
     ]);
     const flightsRow = r.rows.find((x) => x.label === "Example Flights" && x.clickable)!;
     expect(flightsRow.href).toBe(
-      "/expenses?category=Example+Flights&from=2026-03-01&to=2026-04-30&currency=USD&archived=include&exact=1",
+      `/expenses?category=${flights.sourceId}&from=2026-03-01&to=2026-04-30&currency=USD&archived=include&exact=1`,
     );
     expect(flightsRow.cellHrefs).toEqual([
-      "/expenses?category=Example+Flights&from=2026-03-01&to=2026-03-31&currency=USD&archived=include&exact=1",
-      "/expenses?category=Example+Flights&from=2026-04-01&to=2026-04-30&currency=USD&archived=include&exact=1",
-      "/expenses?category=Example+Flights&from=2026-03-01&to=2026-04-30&currency=USD&archived=include&exact=1",
+      `/expenses?category=${flights.sourceId}&from=2026-03-01&to=2026-03-31&currency=USD&archived=include&exact=1`,
+      `/expenses?category=${flights.sourceId}&from=2026-04-01&to=2026-04-30&currency=USD&archived=include&exact=1`,
+      `/expenses?category=${flights.sourceId}&from=2026-03-01&to=2026-04-30&currency=USD&archived=include&exact=1`,
     ]);
 
     // Refund rows are not clickable (Reconcile bank transactions, not /expenses records).

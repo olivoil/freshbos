@@ -5071,8 +5071,13 @@ function buildReport(
               : { key: "p:", label: "No Project", filter: null };
           }
           default: {
+            // By the category itself, not its name: a Cost of Goods Sold category and an
+            // Operating Expenses one can share a name (#1586). Every Uncategorized one is one row.
             const label = categoryOf(e.categorySourceId, e.date);
-            return { key: `k:${label}`, label, filter: { category: label } };
+            const id = label === UNCATEGORIZED_LABEL ? null : e.categorySourceId;
+            return id
+              ? { key: `k:id:${id}`, label, filter: { category: id } }
+              : { key: `k:${label}`, label, filter: { category: label } };
           }
         }
       };
@@ -5205,6 +5210,12 @@ function buildReport(
           const diff = byMagnitude ? Math.abs(y.total) - Math.abs(x.total) : y.total - x.total;
           return diff || x.name.localeCompare(y.name);
         });
+      // The list filters by the category's id, so a Cost of Goods Sold category and an Operating
+      // Expenses one with the same name each list only their own expenses (#1586). Every
+      // Uncategorized one shares a row, which the list matches by name.
+      const categoryFilter = (node: { id: string; name: string }): Record<string, string> => ({
+        category: node.id === "uncategorized" ? UNCATEGORIZED_LABEL : node.id,
+      });
       const pushCategoryRows = (
         tree: ReturnType<typeof createCategoryTree>,
         opts: { link: boolean; byMagnitude?: boolean },
@@ -5216,7 +5227,7 @@ function buildReport(
             kind: "line",
             indentLevel: 0,
           };
-          if (opts.link) attachLinks(parentRow, { category: g.name }, false);
+          if (opts.link) attachLinks(parentRow, categoryFilter(g), false);
           rows.push(parentRow);
           for (const ch of sortTree(g.children.values(), opts.byMagnitude)) {
             const childRow: ReportRow = {
@@ -5226,7 +5237,7 @@ function buildReport(
               indent: true,
               indentLevel: 1,
             };
-            if (opts.link) attachLinks(childRow, { category: ch.name }, true);
+            if (opts.link) attachLinks(childRow, categoryFilter(ch), true);
             rows.push(childRow);
           }
         }
