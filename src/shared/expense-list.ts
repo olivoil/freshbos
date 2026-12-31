@@ -31,7 +31,10 @@ export type ExpenseListRow = {
 export type ExpenseListFilters = {
   view?: "active" | "archived" | "deleted";
   q?: string;
-  /** A category name: a parent category also matches its sub-categories (#566). */
+  /**
+   * A category id, or a name (Uncategorized, older links): a parent category also matches its
+   * sub-categories (#566). Ids keep same-named COGS and Operating categories apart (#1586).
+   */
   category?: string;
   /** "include": the active view lists archived expenses too (the dashboard's Spending counts them). */
   archived?: "include" | "";

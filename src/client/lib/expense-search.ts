@@ -9,7 +9,10 @@ import { validateListUrlState } from "../components/kit/list-url-state";
 import type { ListUrlState } from "../components/kit/list-url-state";
 
 export type ExpenseListFilters = {
-  /** Category name (or Uncategorized); a parent category includes its sub-categories. */
+  /**
+   * Category id (or a name: Uncategorized, or an older link); a parent category includes its
+   * sub-categories. Report links pass the id, so same-named COGS and Operating categories stay apart (#1586).
+   */
   category?: string;
   /** "include": list archived expenses with the active ones (the dashboard's Spending links, #566). */
   archived?: "include";
