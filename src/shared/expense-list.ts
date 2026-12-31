@@ -3,6 +3,17 @@
  * sorts and pages it (src/server/ops/domain-list-pages.ts).
  */
 
+import { UNCATEGORIZED_LABEL } from "./uncategorized";
+
+/**
+ * The `category` filter that lists one Spending slice's expenses: its parent category's id ("" is
+ * the Uncategorized Expenses slice, matched by name). By id, not name, so a Cost of Goods Sold
+ * category and an Operating Expenses one that share a name each list only their own (#1588).
+ */
+export function spendingCategoryFilter(id: string): string {
+  return id || UNCATEGORIZED_LABEL;
+}
+
 /** An expense as the server lists and filters it. */
 export type ExpenseListRow = {
   sourceId: string;

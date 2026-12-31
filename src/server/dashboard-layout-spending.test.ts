@@ -5,6 +5,7 @@ import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "./test-utils";
 import { resolveMemberPermissions } from "./services/auth-service";
 import type { RoleName } from "./services/auth-service";
 import { checkApiEndpointPermission } from "../shared/api-permissions";
+import { spendingCategoryFilter } from "../shared/expense-list";
 
 let app: ReturnType<typeof createTestApp>;
 beforeEach(async () => {
@@ -53,6 +54,60 @@ describe("Spending by parent category (#566)", () => {
     expect(linked.total).toBe(3);
     expect((await page("category=Travel%20Test")).total).toBe(2);
     expect((await page("category=Flights%20Test")).total).toBe(1);
+  });
+});
+
+describe("Spending links with same-named categories (#1588)", () => {
+  it("lists only each slice's own expenses when a COGS and an Operating category share a name", async () => {
+    const cat = (body: object) => api("POST", "resources/expenseCategories", body);
+    const cogs = await cat({ category: "Example Freight", isCogs: true });
+    const op = await cat({ category: "Example Freight" });
+    const cogsSub = await cat({
+      category: "Example Parts",
+      parentSourceId: cogs.sourceId,
+      isCogs: true,
+    });
+    const year = (await api("GET", "dashboard/widgets")).years[0];
+    const date = `${year}-06-01`;
+    const spend = (vendor: string, amount: string, categorySourceId?: string) =>
+      api("POST", "resources/expenses", { vendor, date, amount, categorySourceId });
+    await spend("Example Mill", "40.00", cogs.sourceId);
+    await spend("Example Bolts", "15.00", cogsSub.sourceId);
+    await spend("Example Paper Co.", "25.00", op.sourceId);
+    await spend("Example Diner", "12.00");
+
+    const w = await api("GET", `dashboard/widgets?spendingPeriod=${year}`);
+    const slices: Array<{ id: string; name: string; amount: number }> = w.spending.categories;
+    expect(slices).toEqual(
+      expect.arrayContaining([
+        { id: cogs.sourceId, name: "Example Freight", amount: 55 },
+        { id: op.sourceId, name: "Example Freight", amount: 25 },
+        { id: "", name: "Uncategorized Expenses", amount: 12 },
+      ]),
+    );
+
+    // Each slice's link, as the Spending card builds it, lists that slice's expenses only.
+    const listed = async (id: string) => {
+      const qs = new URLSearchParams({
+        all: "1",
+        category: spendingCategoryFilter(id),
+        archived: "include",
+        dateFrom: `${year}-01-01`,
+        dateTo: `${year}-12-31`,
+      });
+      const page = await api("GET", `expenses/page?${qs}`);
+      const rows: Array<{ vendor: string; amount: string }> = page.rows;
+      return {
+        vendors: rows.map((r) => r.vendor).sort(),
+        total: rows.reduce((sum, r) => sum + Number(r.amount), 0),
+      };
+    };
+    expect(await listed(cogs.sourceId)).toEqual({
+      vendors: ["Example Bolts", "Example Mill"],
+      total: 55,
+    });
+    expect(await listed(op.sourceId)).toEqual({ vendors: ["Example Paper Co."], total: 25 });
+    expect(await listed("")).toEqual({ vendors: ["Example Diner"], total: 12 });
   });
 });
 

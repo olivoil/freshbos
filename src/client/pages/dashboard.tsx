@@ -77,6 +77,7 @@ import type { DashboardProfitLoss } from "./reporting/dashboard-data";
 import { AGING_RANGES } from "../lib/invoice-search";
 import type { ReportSearch } from "../lib/report-search";
 import { summarizeReceivables } from "../../shared/receivables";
+import { spendingCategoryFilter } from "../../shared/expense-list";
 
 /**
  * Search params that open a report on a widget's period, currency and method, so "View … Report"
@@ -1944,6 +1945,7 @@ function SpendingCard({
     const totalMinor = toMinor(spending?.total ?? 0, 3);
     const list = (spending?.categories ?? [])
       .map((c) => ({
+        id: c.id,
         name: c.name,
         amount: c.amount,
         pct: totalMinor > 0 ? (toMinor(c.amount, 3) / totalMinor) * 100 : 0,
@@ -2077,7 +2079,7 @@ function SpendingCard({
                   cumulativePct += cat.pct;
                   return (
                     <circle
-                      key={cat.name}
+                      key={cat.other ? "other" : `c:${cat.id ?? cat.name}`}
                       cx="78"
                       cy="78"
                       r={radius}
@@ -2138,7 +2140,7 @@ function SpendingCard({
               <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                 {breakdown.categories.map((cat) => (
                   <div
-                    key={cat.name}
+                    key={cat.other ? "other" : `c:${cat.id ?? cat.name}`}
                     style={{
                       display: "flex",
                       alignItems: "center",
@@ -2165,7 +2167,8 @@ function SpendingCard({
                         <Link
                           to="/expenses"
                           search={{
-                            category: cat.name,
+                            // By id: same-named COGS and Operating categories stay apart (#1588).
+                            category: spendingCategoryFilter(cat.id ?? ""),
                             archived: "include",
                             // Spending is per currency: list only the widget's currency (#636).
                             currency,

@@ -135,17 +135,22 @@ export type RevenueStream = { name: string; amount: number; pct: number; other?:
  * The top `count` rows by amount, then one "Other" row for the rest, so the rows add up to `total`
  * (a donut has no gap, and the percentages are of the report's total). `pct` is of `total`.
  */
-export function topWithOther<T extends { name: string; amount: number }>(
+export function topWithOther<T extends { name: string; amount: number; id?: string }>(
   rows: T[],
   total: number,
   count: number,
-): Array<{ name: string; amount: number; pct: number; other?: boolean }> {
+): Array<{ name: string; amount: number; pct: number; other?: boolean; id?: string }> {
   const sorted = [...rows].sort((a, b) => b.amount - a.amount);
   const top = sorted.slice(0, count);
   const pct = (amount: number) => (total > 0 ? (amount / total) * 100 : 0);
-  const out: Array<{ name: string; amount: number; pct: number; other?: boolean }> = top.map(
-    (r) => ({ name: r.name, amount: r.amount, pct: pct(r.amount) }),
-  );
+  // A row's `id` comes along, so links can name the record rather than its name (#1588).
+  const out: Array<{ name: string; amount: number; pct: number; other?: boolean; id?: string }> =
+    top.map((r) => ({
+      name: r.name,
+      amount: r.amount,
+      pct: pct(r.amount),
+      ...(r.id !== undefined ? { id: r.id } : {}),
+    }));
   const topMinor = top.reduce((sum, r) => sum + Math.round(r.amount * 1000), 0);
   const restMinor = Math.round(total * 1000) - topMinor;
   if (sorted.length > count && restMinor !== 0) {
